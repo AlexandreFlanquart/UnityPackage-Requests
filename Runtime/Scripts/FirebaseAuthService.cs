@@ -63,7 +63,9 @@ namespace MyUnityPackage.Requests
             googleConfig = new GoogleSignInConfiguration
             {
                 WebClientId = webClientId,
-                RequestIdToken = true
+                RequestIdToken = true,
+                // Without the email scope the Firebase account is created with no email address.
+                RequestEmail = true
             };
 
             if (_user != null)
@@ -162,7 +164,7 @@ namespace MyUnityPackage.Requests
 
                     _user = result;
 
-                    MUPLogger.Info($"[FirebaseAuthService] Google Sign-In success. User: {_user.DisplayName}");
+                    MUPLogger.Info($"[FirebaseAuthService] Google Sign-In success. User: {_user.UserId}");
                 }
                 catch (Exception ex)
                 {
@@ -205,7 +207,7 @@ namespace MyUnityPackage.Requests
 
             await RunExclusive(async () =>
             {
-                MUPLogger.Info($"[FirebaseAuthService] Creating account: {email}");
+                MUPLogger.Info("[FirebaseAuthService] Creating account...");
 
                 try
                 {
@@ -235,7 +237,7 @@ namespace MyUnityPackage.Requests
 
             await RunExclusive(async () =>
             {
-                MUPLogger.Info($"[FirebaseAuthService] Signing in: {email}");
+                MUPLogger.Info("[FirebaseAuthService] Signing in...");
 
                 try
                 {
@@ -261,7 +263,7 @@ namespace MyUnityPackage.Requests
         {
             EnsureReady();
 
-            MUPLogger.Info($"[FirebaseAuthService] Sending password reset email to: {email}");
+            MUPLogger.Info("[FirebaseAuthService] Sending password reset email...");
 
             try
             {
@@ -326,7 +328,7 @@ namespace MyUnityPackage.Requests
             if (_user == null)
                 throw new InvalidOperationException("No user signed in.");
 
-            MUPLogger.Info($"[FirebaseAuthService] Updating display name to: {displayName}");
+            MUPLogger.Info("[FirebaseAuthService] Updating display name...");
 
             try
             {
