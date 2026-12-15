@@ -146,6 +146,10 @@ namespace MyUnityPackage.Requests
                 {
                     GoogleSignIn.Configuration = googleConfig;
 
+                    // The native client keeps the last Google account and would reuse it silently
+                    // (Firebase sign-out does not clear it). Forget it so the account picker always opens.
+                    GoogleSignIn.DefaultInstance.SignOut();
+
                     GoogleSignInUser googleUser = await WithTimeout(
                         GoogleSignIn.DefaultInstance.SignIn(),
                         15000
