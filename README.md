@@ -29,5 +29,53 @@ Your package is now installed and ready to use in your Unity project. 🎮🚀
 
 <br>
 
+## 🔒 Security — Firestore Rules (required)
+
+The Unity client **cannot** enforce data security: anyone with a valid auth token can call the
+Firestore API directly and bypass every client-side check (age clamping, email-verified gating, …).
+Access control and validation **must** be enforced by Firestore Security Rules.
+
+A reference ruleset ships in [`Firebase~/firestore.rules`](Firebase~/firestore.rules). For **each**
+consuming project:
+
+1. Open the Firebase Console → **Firestore Database** (create the database if it does not exist yet).
+2. Go to the **Rules** tab, paste the contents of `firestore.rules`, and **Publish**
+   (or `firebase deploy --only firestore:rules`).
+3. Adapt the `validUserData()` function to your own saved schema.
+
+Key guarantees of the reference rules:
+- A user can only read/write/delete **their own** `Users/{uid}` document.
+- A collection-wide read of `Users` is rejected (no leaking every account).
+- Server-side field validation (age/description/role) that the client cannot bypass.
+
+## 💾 Saving your own data classes
+
+Any class implementing `IFirestoreData` can be saved/loaded/deleted through `AccountManager`:
+
+```csharp
+[Firebase.Firestore.FirestoreData]
+public sealed class PlayerProgress : IFirestoreData
+{
+    [Firebase.Firestore.FirestoreProperty("schemaVersion")]
+    public int SchemaVersion { get; set; } = 1;   // bump when the shape changes
+
+    [Firebase.Firestore.FirestoreProperty("level")]
+    public int Level { get; set; }
+
+    public PlayerProgress() { } // required parameterless constructor
+}
+
+// Save / load the current user's document (Users/{uid}):
+await account.SaveUserDataAsync(progress);
+PlayerProgress loaded = await account.LoadUserDataAsync<PlayerProgress>();
+
+// Or any collection/document (e.g. shared data):
+await account.SaveDataAsync("Leaderboards", id, entry);
+```
+
+⚠ `SaveDataAsync` uses `MergeAll`: a key removed from a nested map on the client is **not** deleted
+server-side. Delete such fields explicitly, and prefer `FieldValue.Increment`/transactions for
+counters written from multiple devices.
+
 ## 🛠️ Troubleshouting
 If there is an issue, report it to a dev.

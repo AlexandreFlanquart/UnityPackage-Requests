@@ -22,9 +22,19 @@ namespace MyUnityPackage.Requests.Samples
                 userData = new UserData();
                 return;
             }
-            
+
             userData = data;
             MUPLogger.Info($"[User] Data loaded: {userData.Description}, Age: {userData.Age}, Role: {userData.Role}");
+        }
+
+        /// <summary>
+        /// Clears in-memory data back to defaults. Call on sign-out so the next account never
+        /// inherits the previous user's data.
+        /// </summary>
+        public void Reset()
+        {
+            userData = new UserData();
+            MUPLogger.Info("[User] Data reset to defaults.");
         }
     }
 }

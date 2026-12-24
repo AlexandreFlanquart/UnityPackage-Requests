@@ -1,10 +1,27 @@
 namespace MyUnityPackage.Requests
 {
     /// <summary>
-    /// Marker interface for Firestore-serializable data classes.
-    /// Classes implementing this interface should also have the [FirestoreData] attribute.
+    /// Contract for any class that can be saved/loaded through the backend.
     /// </summary>
-    public interface IFirestoreData 
+    /// <remarks>
+    /// To make a new savable class:
+    /// <list type="number">
+    /// <item>Implement <see cref="IFirestoreData"/>.</item>
+    /// <item>Add the <c>[Firebase.Firestore.FirestoreData]</c> attribute on the class.</item>
+    /// <item>Add <c>[Firebase.Firestore.FirestoreProperty("field_name")]</c> on each persisted property
+    /// (public get/set).</item>
+    /// <item>Provide a public parameterless constructor (required by Firestore deserialization).</item>
+    /// <item>Expose <see cref="SchemaVersion"/> as a <c>[FirestoreProperty]</c> so migrations are possible.</item>
+    /// </list>
+    /// Prefer stable representations for enums (store an explicit value) so reordering enum members
+    /// later does not corrupt already-saved documents.
+    /// </remarks>
+    public interface IFirestoreData
     {
+        /// <summary>
+        /// Version of the data schema for this class. Bump it whenever the persisted shape changes so
+        /// loaders can migrate older documents. Persist it with <c>[FirestoreProperty("schemaVersion")]</c>.
+        /// </summary>
+        int SchemaVersion { get; }
     }
 }

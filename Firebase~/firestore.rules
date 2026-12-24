@@ -1,0 +1,86 @@
+rules_version = '2';
+
+// -----------------------------------------------------------------------------
+// Reference Firestore Security Rules for UnityPackage-Requests.
+//
+// The Unity client CANNOT enforce security: any authenticated user can call the
+// Firestore REST/SDK API directly with their token, bypassing all client-side
+// checks (age clamping, email-verified gating, etc.). Security MUST live here.
+//
+// Deploy per consuming project:
+//   firebase deploy --only firestore:rules
+// (or paste into Firebase Console > Firestore Database > Rules)
+//
+// This file is a starting point. Adapt validUserData() to your saved schema.
+// -----------------------------------------------------------------------------
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Each user owns exactly one document under Users, keyed by their UID.
+    match /Users/{uid} {
+      // A user may read and delete only their own document.
+      allow read, delete: if request.auth != null && request.auth.uid == uid;
+
+      // A user may create/update only their own document, and only with valid data.
+      // NOTE: email_verified is intentionally NOT required here, so the initial
+      // save right after sign-up is not rejected. Keep email verification as a
+      // client-side product gate, not a write gate.
+      allow create, update:
+        if request.auth != null
+        && request.auth.uid == uid
+        && validUserData();
+    }
+
+    // Server-authoritative validation of the sample UserData schema.
+    // Replace/extend these checks to match your own IFirestoreData classes.
+    function validUserData() {
+      let d = request.resource.data;
+      return d.age is int && d.age >= 0 && d.age <= 150
+          && d.description is string && d.description.size() <= 500
+          && d.role is int && d.role >= 0 && d.role <= 3
+          && d.schemaVersion is int;
+    }
+
+    // Public leaderboard — one entry per user at Leaderboard/{uid} (see UI_Leaderboard sample).
+    // Any signed-in user can read the whole board; a user may write ONLY their own entry.
+    // NOTE: client-writable scores are convenient for a sample but tamperable. In production, write
+    // scores from trusted server code (Cloud Functions) and set the client write rule to `if false`.
+    match /Leaderboard/{uid} {
+      allow read:   if request.auth != null;
+      allow delete: if request.auth != null && request.auth.uid == uid;
+      allow create, update:
+        if request.auth != null
+        && request.auth.uid == uid
+        && validLeaderboardEntry();
+    }
+
+    function validLeaderboardEntry() {
+      let d = request.resource.data;
+      return d.displayName is string && d.displayName.size() <= 100
+          && d.score is int
+          && d.schemaVersion is int;
+    }
+
+    // Sample "custom class" demo — one document per user at TestData/{uid} (see UI_TestData sample).
+    match /TestData/{uid} {
+      allow read, delete: if request.auth != null && request.auth.uid == uid;
+      allow create, update:
+        if request.auth != null
+        && request.auth.uid == uid
+        && validTestData();
+    }
+
+    function validTestData() {
+      let d = request.resource.data;
+      return d.label is string && d.label.size() <= 200
+          && d.value is int
+          && d.schemaVersion is int;
+    }
+
+    // Deny everything not explicitly allowed above.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

@@ -7,8 +7,14 @@ using MyUnityPackage.Toolkit;
 
 namespace MyUnityPackage.Requests
 {
+    /// <summary>
+    /// Wraps Firebase Authentication (email/password + Google) with a single-flight lock,
+    /// per-operation timeouts and normalized error messages.
+    /// </summary>
     public sealed class FirebaseAuthService : IDisposable
     {
+        private const int OperationTimeoutMs = TaskExtensions.DefaultTimeoutMs;
+
         public event Action<bool> AuthStateChanged;
 
         public bool IsInitialized { get; private set; }
@@ -24,17 +30,18 @@ namespace MyUnityPackage.Requests
         private Task _initTask;
 
         private GoogleSignInConfiguration googleConfig;
-        private string webClientId;
+        private string _webClientId;
 
-        private bool _authBusy = false;
+        private bool _authBusy;
 
         // ---------------------------------------------------------
         // CONFIGURATION
         // ---------------------------------------------------------
 
+        /// <summary>Sets the Google Web Client ID used to request an ID token during Google Sign-In.</summary>
         public void SetWebClientId(string id)
         {
-            webClientId = id;
+            _webClientId = id;
             MUPLogger.Info($"[FirebaseAuthService] WebClientId set to: {id}");
         }
 
@@ -42,6 +49,7 @@ namespace MyUnityPackage.Requests
         // INITIALISATION
         // ---------------------------------------------------------
 
+        /// <summary>Initializes the auth service (idempotent).</summary>
         public Task InitializeAsync()
         {
             _initTask ??= InitializeInternalAsync();
@@ -52,7 +60,7 @@ namespace MyUnityPackage.Requests
         {
             if (IsInitialized) return;
 
-            MUPLogger.Info("[FirebaseAuthService] Initializing FirebaseAuthService...");
+            MUPLogger.Info("[FirebaseAuthService] Initializing...");
 
             await FirebaseBootstrap.InitializeAsync();
 
@@ -62,14 +70,26 @@ namespace MyUnityPackage.Requests
 
             googleConfig = new GoogleSignInConfiguration
             {
-                WebClientId = webClientId,
-                RequestIdToken = true
+                WebClientId = _webClientId,
+                RequestIdToken = true,
+                // Without the email scope the Firebase account is created with no email address.
+                RequestEmail = true
             };
 
             if (_user != null)
             {
                 MUPLogger.Info("[FirebaseAuthService] Existing user detected, reloading...");
-                await ReloadUserAsync();
+
+                // Best-effort: a failed/timed-out reload (e.g. app started offline) must not prevent
+                // initialization — we keep the cached session and let the caller proceed.
+                try
+                {
+                    await ReloadUserAsync();
+                }
+                catch (Exception ex)
+                {
+                    MUPLogger.Warning($"[FirebaseAuthService] Startup reload failed, using cached session: {ex.Message}");
+                }
             }
 
             IsInitialized = true;
@@ -77,9 +97,13 @@ namespace MyUnityPackage.Requests
         }
 
         // ---------------------------------------------------------
-        // VERROU & TIMEOUT
+        // SINGLE-FLIGHT LOCK
         // ---------------------------------------------------------
 
+        /// <summary>
+        /// Runs <paramref name="action"/> only if no other auth operation is in progress.
+        /// Prevents overlapping sign-in/sign-up/delete calls from racing.
+        /// </summary>
         private async Task RunExclusive(Func<Task> action)
         {
             if (_authBusy)
@@ -89,8 +113,6 @@ namespace MyUnityPackage.Requests
             }
 
             _authBusy = true;
-            MUPLogger.Info("[FirebaseAuthService] Auth lock acquired.");
-
             try
             {
                 await action();
@@ -98,45 +120,23 @@ namespace MyUnityPackage.Requests
             finally
             {
                 _authBusy = false;
-                MUPLogger.Info("[FirebaseAuthService] Auth lock released.");
             }
-        }
-
-        private async Task<T> WithTimeout<T>(Task<T> task, int timeoutMs = 15000)
-        {
-            var delay = Task.Delay(timeoutMs);
-            var completed = await Task.WhenAny(task, delay);
-
-            if (completed == delay)
-            {
-                MUPLogger.Error("[FirebaseAuthService] Operation timed out.");
-                throw new TimeoutException("The authentication operation timed out.");
-            }
-
-            return await task;
-        }
-
-        private async Task WithTimeout(Task task, int timeoutMs = 15000)
-        {
-            var delay = Task.Delay(timeoutMs);
-            var completed = await Task.WhenAny(task, delay);
-
-            if (completed == delay)
-            {
-                MUPLogger.Error("[FirebaseAuthService] Operation timed out.");
-                throw new TimeoutException("The authentication operation timed out.");
-            }
-
-            await task;
         }
 
         // ---------------------------------------------------------
         // GOOGLE SIGN-IN
         // ---------------------------------------------------------
 
+        /// <summary>Signs in with Google and exchanges the ID token for a Firebase credential.</summary>
         public async Task SignInWithGoogleAsync()
         {
             EnsureReady();
+
+            if (string.IsNullOrWhiteSpace(_webClientId))
+            {
+                MUPLogger.Error("[FirebaseAuthService] Google Sign-In requires a WebClientId. Set it on AccountManager.");
+                throw new InvalidOperationException("Google Sign-In is not configured: missing WebClientId.");
+            }
 
             await RunExclusive(async () =>
             {
@@ -150,23 +150,19 @@ namespace MyUnityPackage.Requests
                     // (Firebase sign-out does not clear it). Forget it so the account picker always opens.
                     GoogleSignIn.DefaultInstance.SignOut();
 
-                    GoogleSignInUser googleUser = await WithTimeout(
-                        GoogleSignIn.DefaultInstance.SignIn(),
-                        15000
-                    );
+                    // No timeout here: this opens the native Google account picker and is driven by the
+                    // user, who may legitimately take longer than a network timeout. Cancelling our await
+                    // while the native UI is still open would leave the flow inconsistent.
+                    GoogleSignInUser googleUser = await GoogleSignIn.DefaultInstance.SignIn();
 
                     MUPLogger.Info("[FirebaseAuthService] Google token received, signing into Firebase...");
 
                     var credential = GoogleAuthProvider.GetCredential(googleUser.IdToken, null);
 
-                    var result = await WithTimeout(
-                        _auth.SignInWithCredentialAsync(credential),
-                        15000
-                    );
+                    _user = await _auth.SignInWithCredentialAsync(credential)
+                        .WithTimeout(OperationTimeoutMs, "Firebase SignInWithCredential");
 
-                    _user = result;
-
-                    MUPLogger.Info($"[FirebaseAuthService] Google Sign-In success. User: {_user.DisplayName}");
+                    MUPLogger.Info($"[FirebaseAuthService] Google Sign-In success. User: {_user.UserId}");
                 }
                 catch (Exception ex)
                 {
@@ -176,6 +172,7 @@ namespace MyUnityPackage.Requests
             });
         }
 
+        /// <summary>Signs out from both Firebase and Google.</summary>
         public void SignOutGoogle()
         {
             EnsureReady();
@@ -187,6 +184,7 @@ namespace MyUnityPackage.Requests
             MUPLogger.Info("[FirebaseAuthService] Google Sign-Out complete.");
         }
 
+        /// <summary>Signs out and revokes the Google authorization for this app.</summary>
         public void DisconnectGoogle()
         {
             EnsureReady();
@@ -202,6 +200,7 @@ namespace MyUnityPackage.Requests
         // EMAIL / PASSWORD
         // ---------------------------------------------------------
 
+        /// <summary>Creates an email/password account and sends a verification email.</summary>
         public async Task SignUpEmailAsync(string email, string password)
         {
             EnsureReady();
@@ -209,14 +208,12 @@ namespace MyUnityPackage.Requests
 
             await RunExclusive(async () =>
             {
-                MUPLogger.Info($"[FirebaseAuthService] Creating account: {email}");
+                MUPLogger.Info("[FirebaseAuthService] Creating account...");
 
                 try
                 {
-                    var result = await WithTimeout(
-                        _auth.CreateUserWithEmailAndPasswordAsync(email, password),
-                        15000
-                    );
+                    var result = await _auth.CreateUserWithEmailAndPasswordAsync(email, password)
+                        .WithTimeout(OperationTimeoutMs, "CreateUser");
 
                     _user = result.User;
 
@@ -232,6 +229,7 @@ namespace MyUnityPackage.Requests
             });
         }
 
+        /// <summary>Signs in with an existing email/password account.</summary>
         public async Task SignInEmailAsync(string email, string password)
         {
             EnsureReady();
@@ -239,14 +237,12 @@ namespace MyUnityPackage.Requests
 
             await RunExclusive(async () =>
             {
-                MUPLogger.Info($"[FirebaseAuthService] Signing in: {email}");
+                MUPLogger.Info("[FirebaseAuthService] Signing in...");
 
                 try
                 {
-                    var result = await WithTimeout(
-                        _auth.SignInWithEmailAndPasswordAsync(email, password),
-                        15000
-                    );
+                    var result = await _auth.SignInWithEmailAndPasswordAsync(email, password)
+                        .WithTimeout(OperationTimeoutMs, "SignIn");
 
                     _user = result.User;
 
@@ -261,15 +257,46 @@ namespace MyUnityPackage.Requests
             });
         }
 
+        /// <summary>
+        /// Re-authenticates the current user with their email/password. Required before sensitive
+        /// operations (e.g. account deletion) when the session is too old.
+        /// </summary>
+        public async Task ReauthenticateEmailAsync(string email, string password)
+        {
+            if (_user == null)
+                throw new InvalidOperationException("No user signed in.");
+            ValidateCredentials(email, password);
+
+            MUPLogger.Info("[FirebaseAuthService] Re-authenticating user...");
+
+            try
+            {
+                var credential = EmailAuthProvider.GetCredential(email, password);
+                await _user.ReauthenticateAsync(credential)
+                    .WithTimeout(OperationTimeoutMs, "Reauthenticate");
+                _user = _auth.CurrentUser;
+
+                MUPLogger.Info("[FirebaseAuthService] Re-authentication complete.");
+            }
+            catch (FirebaseException ex)
+            {
+                var msg = GetFirebaseErrorMessage(ex);
+                MUPLogger.Error($"[FirebaseAuthService] Re-authentication failed: {msg}");
+                throw new Exception(msg, ex);
+            }
+        }
+
+        /// <summary>Sends a password reset email.</summary>
         public async Task SendPasswordResetEmailAsync(string email)
         {
             EnsureReady();
 
-            MUPLogger.Info($"[FirebaseAuthService] Sending password reset email to: {email}");
+            MUPLogger.Info("[FirebaseAuthService] Sending password reset email...");
 
             try
             {
-                await WithTimeout(_auth.SendPasswordResetEmailAsync(email), 15000);
+                await _auth.SendPasswordResetEmailAsync(email)
+                    .WithTimeout(OperationTimeoutMs, "PasswordReset");
                 MUPLogger.Info("[FirebaseAuthService] Password reset email sent.");
             }
             catch (FirebaseException ex)
@@ -280,6 +307,7 @@ namespace MyUnityPackage.Requests
             }
         }
 
+        /// <summary>Sends a verification email to the current user.</summary>
         public async Task SendEmailVerificationAsync()
         {
             if (_user == null)
@@ -289,7 +317,8 @@ namespace MyUnityPackage.Requests
 
             try
             {
-                await WithTimeout(_user.SendEmailVerificationAsync(), 15000);
+                await _user.SendEmailVerificationAsync()
+                    .WithTimeout(OperationTimeoutMs, "SendVerification");
                 MUPLogger.Info("[FirebaseAuthService] Verification email sent.");
             }
             catch (FirebaseException ex)
@@ -300,6 +329,7 @@ namespace MyUnityPackage.Requests
             }
         }
 
+        /// <summary>Reloads the current user from the server (refreshes email-verified state, etc.).</summary>
         public async Task ReloadUserAsync()
         {
             if (_user == null)
@@ -312,7 +342,7 @@ namespace MyUnityPackage.Requests
 
             try
             {
-                await WithTimeout(_user.ReloadAsync(), 15000);
+                await _user.ReloadAsync().WithTimeout(OperationTimeoutMs, "ReloadUser");
                 _user = _auth.CurrentUser;
 
                 MUPLogger.Info("[FirebaseAuthService] User reloaded.");
@@ -325,17 +355,19 @@ namespace MyUnityPackage.Requests
             }
         }
 
+        /// <summary>Updates the current user's display name.</summary>
         public async Task UpdateDisplayNameAsync(string displayName)
         {
             if (_user == null)
                 throw new InvalidOperationException("No user signed in.");
 
-            MUPLogger.Info($"[FirebaseAuthService] Updating display name to: {displayName}");
+            MUPLogger.Info("[FirebaseAuthService] Updating display name...");
 
             try
             {
                 var profile = new UserProfile { DisplayName = displayName };
-                await WithTimeout(_user.UpdateUserProfileAsync(profile), 15000);
+                await _user.UpdateUserProfileAsync(profile)
+                    .WithTimeout(OperationTimeoutMs, "UpdateProfile");
 
                 MUPLogger.Info("[FirebaseAuthService] Display name updated.");
             }
@@ -347,6 +379,7 @@ namespace MyUnityPackage.Requests
             }
         }
 
+        /// <summary>Signs the current user out (local session only).</summary>
         public void SignOut()
         {
             if (_auth == null) return;
@@ -356,6 +389,17 @@ namespace MyUnityPackage.Requests
             MUPLogger.Info("[FirebaseAuthService] SignOut complete.");
         }
 
+        /// <summary>
+        /// Permanently deletes the current Firebase Auth user.
+        /// </summary>
+        /// <remarks>
+        /// This only deletes the authentication record, not any stored data. Delete backend documents
+        /// BEFORE calling this (see <see cref="AccountManager.DeleteAccountAsync"/>).
+        /// </remarks>
+        /// <exception cref="ReauthenticationRequiredException">
+        /// Thrown when Firebase requires a recent login. Re-authenticate (e.g. via
+        /// <see cref="ReauthenticateEmailAsync"/>) and retry.
+        /// </exception>
         public async Task DeleteAccountAsync()
         {
             if (_user == null)
@@ -365,10 +409,16 @@ namespace MyUnityPackage.Requests
 
             try
             {
-                await WithTimeout(_user.DeleteAsync(), 15000);
+                await _user.DeleteAsync().WithTimeout(OperationTimeoutMs, "DeleteAccount");
                 _user = null;
 
                 MUPLogger.Info("[FirebaseAuthService] Account deleted.");
+            }
+            catch (FirebaseException ex) when (ex.ErrorCode == (int)AuthError.RequiresRecentLogin)
+            {
+                MUPLogger.Warning("[FirebaseAuthService] Delete requires recent login.");
+                throw new ReauthenticationRequiredException(
+                    "Please sign in again before deleting your account.", ex);
             }
             catch (FirebaseException ex)
             {
@@ -417,13 +467,14 @@ namespace MyUnityPackage.Requests
         {
             return ex.ErrorCode switch
             {
-                (int)AuthError.EmailAlreadyInUse => "Email or password incorrect.",
+                (int)AuthError.EmailAlreadyInUse => "This email is already in use.",
                 (int)AuthError.InvalidEmail => "Invalid email address.",
                 (int)AuthError.WeakPassword => "Password is too weak.",
                 (int)AuthError.WrongPassword => "Email or password incorrect.",
                 (int)AuthError.UserNotFound => "Email or password incorrect.",
                 (int)AuthError.UserDisabled => "This account is disabled.",
                 (int)AuthError.TooManyRequests => "Too many attempts. Try later.",
+                (int)AuthError.RequiresRecentLogin => "Please sign in again to continue.",
                 _ => ex.Message
             };
         }
@@ -439,17 +490,19 @@ namespace MyUnityPackage.Requests
                 _auth.StateChanged -= OnAuthStateChanged;
         }
 
+        /// <summary>Returns the current Firebase user, or <c>null</c> if signed out.</summary>
         public FirebaseUser GetCurrentUser()
         {
-            if (_user != null)
-            {
-                return _auth.CurrentUser;
-            }
-            else
-            {
-                MUPLogger.Info("[FirebaseAuthService] No user currently signed in.");
-                return null;
-            }
+            return _auth?.CurrentUser;
         }
+    }
+
+    /// <summary>
+    /// Thrown by sensitive operations (e.g. account deletion) when Firebase requires the user to have
+    /// signed in recently. Callers should re-authenticate and retry.
+    /// </summary>
+    public sealed class ReauthenticationRequiredException : Exception
+    {
+        public ReauthenticationRequiredException(string message, Exception inner) : base(message, inner) { }
     }
 }

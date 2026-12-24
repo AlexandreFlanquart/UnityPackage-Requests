@@ -7,7 +7,7 @@ using UnityEngine.UI;
 
 namespace MyUnityPackage.Requests.Samples
 {
-    public sealed class UI_Connexion : UI_Base
+    public sealed class UI_Connexion : UI_RequestBase
     {
         [Header("Panels")]
         [SerializeField] private GameObject signInPanel;
@@ -47,8 +47,6 @@ namespace MyUnityPackage.Requests.Samples
         private AccountManager _account;
         private FirebaseGameManager _gameManager;
         private User _user;
-        private bool _isUiLocked;
-        private UI_AlwaysVisible uiAlwaysVisible;
 
         private enum UIPanel { SignIn, SignUp, ForgotPassword, VerifyEmail }
 
@@ -59,10 +57,6 @@ namespace MyUnityPackage.Requests.Samples
             _account = ServiceLocator.GetService<AccountManager>();
             _gameManager = ServiceLocator.GetService<FirebaseGameManager>();
             _user = ServiceLocator.GetService<User>();
-            uiAlwaysVisible = ServiceLocator.GetService<UI_AlwaysVisible>();
-
-            if (uiAlwaysVisible == null)
-                MUPLogger.Warning("[UI_Connexion] UI_AlwaysVsible not found. Loading screen will not be shown.");
 
             signInButton.onClick.AddListener(() => _ = OnClickSignInAsync());
             goToSignUpButton.onClick.AddListener(() => ShowPanel(UIPanel.SignUp));
@@ -99,28 +93,6 @@ namespace MyUnityPackage.Requests.Samples
             verifyEmailPanel.SetActive(panel == UIPanel.VerifyEmail);
         }
 
-        private async Task RunWithUiLockAsync(Func<Task> action)
-        {
-            if (_isUiLocked)
-            {
-                MUPLogger.Warning("[UI_Connexion] Click ignored: UI is locked by an ongoing operation.");
-                return;
-            }
-
-            _isUiLocked = true;
-            uiAlwaysVisible?.ShowLoading();
-
-            try
-            {
-                await action();
-            }
-            finally
-            {
-                uiAlwaysVisible?.HideLoading();
-                _isUiLocked = false;
-            }
-        }
-
         // ---------------------------------------------------------
         // FEEDBACK
         // ---------------------------------------------------------
@@ -132,16 +104,6 @@ namespace MyUnityPackage.Requests.Samples
             feedbackSignUpText?.gameObject.SetActive(false);
             feedbackForgotPasswordText?.gameObject.SetActive(false);
             feedbackVerifyText?.gameObject.SetActive(false);
-        }
-
-        private void ShowFeedback(TextMeshProUGUI target, string message, bool isError = true)
-        {
-            MUPLogger.Info($"[UI_Connexion] Showing feedback: {(isError ? "Error" : "Success")} - {message}");
-            if (target == null) return;
-
-            target.gameObject.SetActive(true);
-            target.text = message;
-            target.color = isError ? Color.red : Color.green;
         }
 
         // ---------------------------------------------------------
@@ -275,14 +237,26 @@ namespace MyUnityPackage.Requests.Samples
                 try
                 {
                     await _account.SignUpEmailAsync(email, password);
-                    await _account.SaveUserDataAsync(_user.userData);
-
-                    ShowPanel(UIPanel.VerifyEmail);
-                    ShowFeedback(feedbackVerifyText, "Compte créé ! Vérifiez votre email.", false);
                 }
                 catch (Exception ex)
                 {
                     ShowFeedback(feedbackSignUpText, ex.Message);
+                    return;
+                }
+
+                // Account exists now → always move to the verify panel, even if the initial
+                // profile save fails, so the user is never left on an ambiguous screen.
+                ShowPanel(UIPanel.VerifyEmail);
+
+                try
+                {
+                    await _account.SaveUserDataAsync(_user.userData);
+                    ShowFeedback(feedbackVerifyText, "Compte créé ! Vérifiez votre email.", false);
+                }
+                catch (Exception ex)
+                {
+                    MUPLogger.Error($"[UI_Connexion] Initial profile save failed: {ex.Message}");
+                    ShowFeedback(feedbackVerifyText, "Compte créé, mais la sauvegarde initiale a échoué. Réessaie après connexion.");
                 }
             });
         }
@@ -341,16 +315,22 @@ namespace MyUnityPackage.Requests.Samples
 
         private async Task OnClickVerifyNextAsync()
         {
-            await RunWithUiLockAsync(CheckEmailVerifiedAsync);
+            await RunWithUiLockAsync(async () =>
+            {
+                try
+                {
+                    await CheckEmailVerifiedAsync();
+                }
+                catch (Exception ex)
+                {
+                    MUPLogger.Error($"[UI_Connexion] Verify-next failed: {ex.Message}");
+                    ShowFeedback(feedbackVerifyText, ex.Message);
+                }
+            });
         }
 
         private async Task CheckEmailVerifiedAsync()
         {
-            if (_isUiLocked == false)
-            {
-                MUPLogger.Warning("[UI_Connexion] CheckEmailVerifiedAsync called outside UI lock.");
-            }
-
             await _account.ReloadUserAsync();
 
             if (_account.IsEmailVerified)
