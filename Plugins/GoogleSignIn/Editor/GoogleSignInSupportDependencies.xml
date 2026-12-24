@@ -1,9 +1,12 @@
 <?xml version="1.0" encoding="UTF-8" ?>
 <dependencies>
 <!-- Internal library dependency generated at build time. -->
+<!-- Two paths: the first one is found when a game installs this package, the second one when the package is
+     developed in Assets. The resolver warns about the other one, which is expected. -->
   <androidPackages>
     <androidPackage spec="com.google.signin:google-signin-support:1.0.4">
       <repositories>
+        <repository>Assets/Plugins/GoogleSignIn/Editor/m2repository</repository>
         <repository>Assets/_Packages/UnityPackage-Requests/Plugins/GoogleSignIn/Editor/m2repository</repository>
       </repositories>
     </androidPackage>
