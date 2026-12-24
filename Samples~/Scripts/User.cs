@@ -24,7 +24,7 @@ namespace MyUnityPackage.Requests.Samples
             }
 
             userData = data;
-            MUPLogger.Info($"[User] Data loaded: {userData.Description}, Age: {userData.Age}, Role: {userData.Role}");
+            MUPLogger.Info("[User] Data loaded.");
         }
 
         /// <summary>

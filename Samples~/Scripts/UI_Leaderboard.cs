@@ -96,7 +96,7 @@ namespace MyUnityPackage.Requests.Samples
                     Score = score
                 };
 
-                MUPLogger.Info($"[UI_Leaderboard] Upserting score {score} for {entry.DisplayName}...");
+                MUPLogger.Info($"[UI_Leaderboard] Upserting score {score}...");
 
                 try
                 {
@@ -104,7 +104,7 @@ namespace MyUnityPackage.Requests.Samples
                     ShowFeedback(feedbackText, "Score ajouté !", false);
                     await RefreshCoreAsync();
                 }
-                catch (TimeoutException)
+                catch (UserBackendException ex) when (ex.Code is UserBackendError.NoInternet or UserBackendError.Timeout)
                 {
                     MUPLogger.Warning("[UI_Leaderboard] Add score timed out (likely offline); write is queued locally.");
                     ShowFeedback(feedbackText, "Enregistré localement. Sync dès le retour du réseau.", false);

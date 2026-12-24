@@ -16,8 +16,11 @@ namespace MyUnityPackage.Requests.Samples
         [SerializeField] private Button saveProfileButton;
         [SerializeField] private Button deleteAccountButton;
 
-        [Header("Delete confirmation (optional)")]
+        [Header("Delete confirmation")]
         [SerializeField] private GameObject deleteConfirmPanel;
+        [Tooltip("Only shown for an account with a password. The others confirm their identity with Google.")]
+        [SerializeField] private TMP_InputField deletePasswordInputField;
+        [SerializeField] private TextMeshProUGUI deleteFeedbackText;
         [SerializeField] private Button confirmDeleteButton;
         [SerializeField] private Button cancelDeleteButton;
 
@@ -60,7 +63,7 @@ namespace MyUnityPackage.Requests.Samples
             if (confirmDeleteButton) confirmDeleteButton.onClick.AddListener(() => _ = OnClickDeleteConfirmedAsync());
             if (cancelDeleteButton) cancelDeleteButton.onClick.AddListener(HideDeleteConfirm);
 
-            if (deleteConfirmPanel) deleteConfirmPanel.SetActive(false);
+            HideDeleteConfirm();
 
             // Field change listeners (in-memory only; persisted on Save)
             if (ageInputField) ageInputField.onEndEdit.AddListener(OnAgeChanged);
@@ -127,7 +130,7 @@ namespace MyUnityPackage.Requests.Samples
                     await _account.SaveUserDataAsync(_user.userData);
                     ShowFeedback(feedbackText, "Profil sauvegardé.", false);
                 }
-                catch (TimeoutException)
+                catch (UserBackendException ex) when (ex.Code is UserBackendError.NoInternet or UserBackendError.Timeout)
                 {
                     // Firestore offline persistence: the write is cached locally and will sync when
                     // the connection is back — this is not a data loss.
@@ -148,42 +151,43 @@ namespace MyUnityPackage.Requests.Samples
 
         private void OnClickDeleteRequested()
         {
-            if (deleteConfirmPanel != null)
-            {
-                deleteConfirmPanel.SetActive(true);
-                return;
-            }
-
-            // No confirmation UI wired in the scene: warn and proceed (deletion is irreversible).
-            MUPLogger.Warning("[UI_GameData] No delete-confirm panel assigned; deleting without confirmation.");
-            _ = OnClickDeleteConfirmedAsync();
+            deletePasswordInputField.text = "";
+            deletePasswordInputField.gameObject.SetActive(_account.HasPassword);
+            deleteFeedbackText.gameObject.SetActive(false);
+            deleteConfirmPanel.SetActive(true);
         }
 
-        private void HideDeleteConfirm()
-        {
-            if (deleteConfirmPanel) deleteConfirmPanel.SetActive(false);
-        }
+        private void HideDeleteConfirm() => deleteConfirmPanel.SetActive(false);
 
         private async Task OnClickDeleteConfirmedAsync()
         {
-            HideDeleteConfirm();
-
             await RunWithUiLockAsync(async () =>
             {
                 try
                 {
-                    // Purges the user's Firestore document first, then deletes the auth account.
-                    await _account.DeleteAccountAsync();
-                    // Auth state change triggers FirebaseGameManager.OnUserSignedOut → login panel.
+                    // Confirms the identity, erases the user's document, then deletes the account.
+                    await _account.DeleteAccountAsync(deletePasswordInputField.text);
+                    // OnSignOut triggers FirebaseGameManager.OnUserSignedOut → login panel.
+                    HideDeleteConfirm();
                 }
-                catch (ReauthenticationRequiredException)
+                catch (UserBackendException ex) when (ex.Code == UserBackendError.DataDeletedOnly)
                 {
-                    ShowFeedback(feedbackText, "Reconnecte-toi puis réessaie de supprimer le compte.");
+                    // Signing in again starts from an empty profile, from which the deletion can be retried.
+                    HideDeleteConfirm();
+                    _account.SignOut();
                 }
-                catch (Exception ex)
+                catch (UserBackendException ex)
                 {
-                    MUPLogger.Error($"[UI_GameData] Delete account failed: {ex.Message}");
-                    ShowFeedback(feedbackText, "Échec de la suppression : " + ex.Message);
+                    // The panel stays open: the player can fix the password and retry.
+                    ShowFeedback(deleteFeedbackText, ex.Code switch
+                    {
+                        UserBackendError.PasswordRequired => "Entre ton mot de passe.",
+                        UserBackendError.WrongCredentials => "Mot de passe incorrect.",
+                        UserBackendError.WrongAccount => "Ce n'est pas le compte connecté.",
+                        UserBackendError.Cancelled => "Suppression annulée.",
+                        UserBackendError.NoInternet => "Pas de connexion internet.",
+                        _ => "Échec de la suppression : " + ex.Message
+                    });
                 }
             });
         }
@@ -197,7 +201,7 @@ namespace MyUnityPackage.Requests.Samples
             if (_user?.userData == null) return;
 
             _user.userData.Age = int.TryParse(value, out int age) ? Mathf.Max(0, age) : 0;
-            MUPLogger.Info($"[UI_GameData] Age changed to: {_user.userData.Age}");
+            MUPLogger.Info("[UI_GameData] Age changed.");
         }
 
         private void OnRoleChanged(int value)
@@ -213,7 +217,7 @@ namespace MyUnityPackage.Requests.Samples
             if (_user?.userData == null) return;
 
             _user.userData.Description = value;
-            MUPLogger.Info($"[UI_GameData] Description changed to: {_user.userData.Description}");
+            MUPLogger.Info("[UI_GameData] Description changed.");
         }
     }
 }

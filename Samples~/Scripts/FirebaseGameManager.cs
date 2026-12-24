@@ -1,11 +1,19 @@
 using MyUnityPackage.Toolkit;
+using TMPro;
 using UnityEngine;
+using UnityEngine.UI;
 using System.Threading.Tasks;
 
 namespace MyUnityPackage.Requests.Samples
 {
     public sealed class FirebaseGameManager : MonoBehaviour
     {
+        [Header("Startup error")]
+        [Tooltip("Shown when Firebase could not start.")]
+        [SerializeField] private GameObject startupErrorPanel;
+        [SerializeField] private TextMeshProUGUI startupErrorText;
+        [SerializeField] private Button retryButton;
+
         private AccountManager _account;
         private UI_Connexion _uiConnexion;
         private UI_GameData _uiGameData;
@@ -20,6 +28,10 @@ namespace MyUnityPackage.Requests.Samples
             _account = ServiceLocator.GetService<AccountManager>();
             _account.OnSignOut += OnUserSignedOut;
             _account.OnInitialized += OnAccountInitialized;
+            _account.OnInitializationFailed += OnAccountInitializationFailed;
+
+            retryButton.onClick.AddListener(OnClickRetry);
+            startupErrorPanel.SetActive(false);
         }
 
         private void OnDestroy()
@@ -28,6 +40,7 @@ namespace MyUnityPackage.Requests.Samples
             {
                 _account.OnSignOut -= OnUserSignedOut;
                 _account.OnInitialized -= OnAccountInitialized;
+                _account.OnInitializationFailed -= OnAccountInitializationFailed;
             }
         }
 
@@ -41,7 +54,8 @@ namespace MyUnityPackage.Requests.Samples
         {
             MUPLogger.Info("[FirebaseGameManager] Account system initialized.");
 
-            ServiceLocator.GetService<UI_AlwaysVisible>()?.HideLoading();
+            // A slow startup can succeed after it was announced as failed.
+            startupErrorPanel.SetActive(false);
 
             if (_account.IsSignedIn && _account.IsEmailVerified)
             {
@@ -57,6 +71,29 @@ namespace MyUnityPackage.Requests.Samples
                     _uiConnexion.Show();
                 }
             }
+
+            // Only now: under it, nobody can sign in with another account while this one is still loading.
+            ServiceLocator.GetService<UI_AlwaysVisible>()?.HideLoading();
+        }
+
+        private void OnAccountInitializationFailed(UserBackendException error)
+        {
+            ServiceLocator.GetService<UI_AlwaysVisible>()?.HideLoading();
+
+            startupErrorText.text = error.Code switch
+            {
+                UserBackendError.NoInternet => "Pas de connexion internet.",
+                UserBackendError.Timeout => "Le serveur ne répond pas.",
+                _ => "Le démarrage a échoué."
+            };
+            startupErrorPanel.SetActive(true);
+        }
+
+        private void OnClickRetry()
+        {
+            startupErrorPanel.SetActive(false);
+            ServiceLocator.GetService<UI_AlwaysVisible>()?.ShowLoading();
+            _ = _account.InitializeAsync();
         }
 
         private void OnUserSignedOut()
@@ -102,7 +139,7 @@ namespace MyUnityPackage.Requests.Samples
             _uiGameData.LoadData(_user);
             IsUserDataLoaded = true;
 
-            MUPLogger.Info($"[FirebaseGameManager] User data loaded: {userData.Description}, Age: {userData.Age}, Role: {userData.Role}");
+            MUPLogger.Info("[FirebaseGameManager] User data loaded.");
         }
     }
 }

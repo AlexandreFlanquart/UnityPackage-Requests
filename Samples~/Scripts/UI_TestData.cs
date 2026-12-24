@@ -82,7 +82,7 @@ namespace MyUnityPackage.Requests.Samples
                     await _account.SaveDataAsync(TestDataCollection, _account.UserId, data);
                     ShowFeedback(feedbackText, "TestData sauvegardé.", false);
                 }
-                catch (TimeoutException)
+                catch (UserBackendException ex) when (ex.Code is UserBackendError.NoInternet or UserBackendError.Timeout)
                 {
                     // Firestore offline persistence: the write is cached locally and syncs later.
                     MUPLogger.Warning("[UI_TestData] Save timed out (likely offline); write is queued locally.");

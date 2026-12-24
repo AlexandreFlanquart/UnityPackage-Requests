@@ -173,6 +173,10 @@ namespace MyUnityPackage.Requests.Samples
                     await _account.SignInGoogleAsync();
                     await CheckEmailVerifiedAsync();
                 }
+                catch (UserBackendException ex) when (ex.Code == UserBackendError.Cancelled)
+                {
+                    // The player closed the account picker: nothing to report.
+                }
                 catch (Exception ex)
                 {
                     ShowFeedback(feedbackSignInText, ex.Message);
@@ -234,9 +238,10 @@ namespace MyUnityPackage.Requests.Samples
                     return;
                 }
 
+                bool isEmailSent;
                 try
                 {
-                    await _account.SignUpEmailAsync(email, password);
+                    isEmailSent = await _account.SignUpEmailAsync(email, password);
                 }
                 catch (Exception ex)
                 {
@@ -251,7 +256,10 @@ namespace MyUnityPackage.Requests.Samples
                 try
                 {
                     await _account.SaveUserDataAsync(_user.userData);
-                    ShowFeedback(feedbackVerifyText, "Compte créé ! Vérifiez votre email.", false);
+                    if (isEmailSent)
+                        ShowFeedback(feedbackVerifyText, "Compte créé ! Vérifiez votre email.", false);
+                    else
+                        ShowFeedback(feedbackVerifyText, "Compte créé, mais l'email n'est pas parti. Renvoyez-le.");
                 }
                 catch (Exception ex)
                 {
