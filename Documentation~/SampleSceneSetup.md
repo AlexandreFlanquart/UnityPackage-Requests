@@ -1,18 +1,20 @@
-# SampleScene — câblage Firebase (sections écran principal)
+# SampleScene — câbler les sections facultatives
 
-Guide pour câbler l'écran post-connexion du sample : **profil + classe de test + check admin +
-leaderboard + déconnexion**. Les panneaux d'authentification (`UI_Connexion`) et de profil
-(`UI_GameData`) existent déjà ; ce document couvre surtout les **3 sections ajoutées**.
-
-> Astuce : une fois l'Éditeur Unity ouvert **avec le bridge MCP For Unity actif** et Claude Code
-> redémarré, ce câblage peut être fait automatiquement via MCP. Sinon, suis les tableaux ci-dessous.
+La scène est jouable telle quelle : démarrage, connexion, profil, déconnexion et suppression de compte
+sont câblés. Trois sections sont livrées **en scripts seulement**, à ajouter toi-même à l'écran de
+profil : **check admin**, **classe de test** et **leaderboard**. Ce document explique comment.
 
 ---
 
 ## 0. Prérequis scène
 
-- Un GameObject avec **`AccountManager`** + champ **Web Client ID** renseigné (Google Sign-In).
-- Un GameObject avec **`FirebaseGameManager`**, **`User`**, **`UI_AlwaysVisible`** (overlay de chargement).
+Déjà en place dans la scène, sous `Managers` :
+
+- `AccountManager`, avec son champ **Web Client Id** : mets celui de **ton** projet Firebase.
+- `GameManager` (`FirebaseGameManager`) et `User`.
+
+À faire de ton côté :
+
 - **Déployer `Firebase~/firestore.rules`** (voir §5) — sans ça, leaderboard et TestData renvoient
   *permission-denied*.
 
@@ -21,18 +23,23 @@ leaderboard + déconnexion**. Les panneaux d'authentification (`UI_Connexion`) e
 ## 1. Structure d'écran cible
 
 ```
-Canvas (root)
-├── LoadingOverlay ................... UI_AlwaysVisible.loadingScreen
-├── ConnexionScreen .................. UI_Connexion (+ CanvasHelper)  [existant]
-└── GameDataScreen ................... UI_GameData  (+ CanvasHelper)  [existant]
-    ├── ProfileSection ................ (infos profil : uid, email, age, role, description)
-    ├── AdminSection .................. + UI_AdminCheck            [NOUVEAU]
-    ├── TestDataSection ............... + UI_TestData             [NOUVEAU]
-    ├── LeaderboardSection ............ + UI_Leaderboard          [NOUVEAU]
-    └── SignOutButton ................. UI_GameData.signOutButton  [existant]
+UI - Canvas
+├── UI_ConnexionScreen - Canvas ...... UI_Connexion (+ CanvasHelper)     [câblé]
+├── UI_GameData - Canvas ............. UI_GameData  (+ CanvasHelper)     [câblé]
+│   ├── profil, boutons, Feedback .... champs de UI_GameData             [câblé]
+│   ├── Admin - Panel ................ + UI_AdminCheck                   [à ajouter]
+│   ├── TestData - Panel ............. + UI_TestData                     [à ajouter]
+│   ├── Leaderboard - Panel .......... + UI_Leaderboard                  [à ajouter]
+│   └── Delete - Panel ............... confirmation de suppression       [câblé]
+└── UI_AlwaysVisible Canvas .......... UI_AlwaysVisible (+ CanvasHelper) [câblé]
+    ├── Loading screen ............... UI_AlwaysVisible.loadingScreen
+    └── Startup error - Panel ........ FirebaseGameManager.startupErrorPanel
 ```
 
-Les 3 nouvelles sections sont de simples `GameObject` **enfants du GameDataScreen** (pas besoin de
+Garde `Delete - Panel` en **dernier enfant** de `UI_GameData - Canvas`, pour qu'il passe devant le
+reste, et `Hide On Start` **décoché** sur `UI_AlwaysVisible Canvas`.
+
+Les 3 sections à ajouter sont de simples `GameObject` **enfants de `UI_GameData - Canvas`** (pas besoin de
 `CanvasHelper` : elles héritent de `UI_SectionBase`, pas de `UI_Base`). Elles s'affichent/se masquent
 avec l'écran parent.
 
@@ -40,7 +47,7 @@ avec l'écran parent.
 
 ## 2. `UI_AdminCheck` (section "check admin")
 
-Ajoute un `GameObject` **AdminSection** avec le composant `UI_AdminCheck` et câble :
+Ajoute un `GameObject` **Admin - Panel** avec le composant `UI_AdminCheck` et câble :
 
 | Champ | À assigner |
 |---|---|
@@ -99,10 +106,13 @@ Le leaderboard se rafraîchit automatiquement sur `OnSignIn` (et à l'ouverture 
 
 ## 5. Règles Firestore (obligatoire)
 
-`Firebase~/firestore.rules` a été mis à jour avec :
+`Firebase~/firestore.rules` contient déjà :
 
 - `Leaderboard/{uid}` : lecture par tout utilisateur connecté, écriture **de sa propre entrée** uniquement.
 - `TestData/{uid}` : lecture/écriture **de son propre document** uniquement.
+
+⚠ Suppression de compte : par défaut, seul `Users/{uid}` est effacé. Si tu câbles ces sections, passe aussi
+leurs documents à `DeleteAccountAsync` dans `UI_GameData` (voir le guide, §8).
 
 Déploie-les : **Console Firebase → Firestore → Rules → coller → Publish** (ou
 `firebase deploy --only firestore:rules`).
@@ -112,7 +122,7 @@ Déploie-les : **Console Firebase → Firestore → Rules → coller → Publish
 
 ---
 
-## 6. Récap des scripts ajoutés
+## 6. Récap des scripts des sections
 
 | Fichier | Rôle |
 |---|---|
@@ -123,5 +133,3 @@ Déploie-les : **Console Firebase → Firestore → Rules → coller → Publish
 | `LeaderboardRowView.cs` | Vue d'une rangée du classement. |
 | `UI_Leaderboard.cs`   | Section liste + ajout de score (upsert). |
 | `UI_AdminCheck.cs`    | Section check-admin. |
-
-Côté runtime : `AccountManager.DisplayName` (passthrough) ajouté pour nommer les entrées du leaderboard.

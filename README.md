@@ -1,10 +1,18 @@
 # MYUNITYPACKAGE-USERBACKEND
-A package to help you manage user-related backend requests, with utilities for request handling, configuration, and integration into your Unity projects.
+User accounts (email / password, Google) and data saving for Unity, on top of Firebase Auth and Firestore.
+
+- 📖 [Guide](Documentation~/Guide.md) (French): setup, sign-in, saving, account deletion, errors, offline
+- 🧩 [Sample scene setup](Documentation~/SampleSceneSetup.md) (French)
+- 📝 [Changelog](CHANGELOG.md)
 
 <br>
 
 ## 📦 How to install in Unity
 This guide explains how to install this Unity package using the **Unity Package Manager**.
+
+Install these first, UPM does not do it for you:
+- [UnityPackage-Toolkit](https://github.com/AlexandreFlanquart/UnityPackage-Toolkit)
+- The Firebase Unity SDK, **Auth** and **Firestore**, with the configuration files of your Firebase project
 
 ### 🔹 1. Open the Package Manager
 1. In Unity, go to the **top menu**.
@@ -20,7 +28,7 @@ This guide explains how to install this Unity package using the **Unity Package 
 
 ### 🔹 3. Install a Specific Version (Optional)
 If you want to install a specific release, **append the tag** at the end of the URL: <br>
-https://github.com/AlexandreFlanquart/UnityPackage-Requests.git#v1.0.0
+https://github.com/AlexandreFlanquart/UnityPackage-Requests.git#v1.0.2
 
 This ensures you get the exact version you need.
 
@@ -48,6 +56,29 @@ Key guarantees of the reference rules:
 - A collection-wide read of `Users` is rejected (no leaking every account).
 - Server-side field validation (age/description/role) that the client cannot bypass.
 
+## 🔑 Quick start
+
+Add an `AccountManager` to your scene, then subscribe in a `Start`:
+
+```csharp
+_account = ServiceLocator.GetService<AccountManager>();
+_account.OnInitialized += ShowHome;
+_account.OnInitializationFailed += ShowStartupError; // retry with _account.InitializeAsync()
+```
+
+Every operation that fails throws a `UserBackendException`. Read its `Code` to choose the message:
+
+```csharp
+try
+{
+    await _account.SignInEmailAsync(email, password);
+}
+catch (UserBackendException ex) when (ex.Code == UserBackendError.WrongCredentials)
+{
+    feedbackText.text = "Wrong email or password.";
+}
+```
+
 ## 💾 Saving your own data classes
 
 Any class implementing `IFirestoreData` can be saved/loaded/deleted through `AccountManager`:
@@ -57,7 +88,7 @@ Any class implementing `IFirestoreData` can be saved/loaded/deleted through `Acc
 public sealed class PlayerProgress : IFirestoreData
 {
     [Firebase.Firestore.FirestoreProperty("schemaVersion")]
-    public int SchemaVersion { get; set; } = 1;   // bump when the shape changes
+    public int SchemaVersion { get; set; } = 1;   // optional, bump when the shape changes
 
     [Firebase.Firestore.FirestoreProperty("level")]
     public int Level { get; set; }
