@@ -26,9 +26,10 @@ namespace MyUnityPackage.Requests
             if (json == null) return false;
 
             // Payloads are small and flat here; a targeted match avoids pulling in a JSON dependency.
+            // The closing [,}] rejects a longer value that only starts like a truthy one, such as 10.
             var match = Regex.Match(
                 json,
-                "\"" + Regex.Escape(claim) + "\"\\s*:\\s*(true|1|\"true\")",
+                "\"" + Regex.Escape(claim) + "\"\\s*:\\s*(true|1|\"true\")\\s*[,}]",
                 RegexOptions.IgnoreCase);
 
             return match.Success;

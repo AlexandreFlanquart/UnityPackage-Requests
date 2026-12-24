@@ -9,6 +9,7 @@ namespace MyUnityPackage.Requests
     /// <summary>
     /// Firestore-backed implementation of <see cref="IUserDataBackend"/>.
     /// Loads/saves/deletes documents for any class implementing <see cref="IFirestoreData"/>.
+    /// Failures are thrown as <see cref="UserBackendException"/>.
     /// </summary>
     public sealed class FirestoreUserDataService : IUserDataBackend
     {
@@ -17,26 +18,20 @@ namespace MyUnityPackage.Requests
 
         public bool IsInitialized { get; private set; }
 
-        private Task _initTask;
+        private readonly RetryableTask _initialization;
 
         private FirebaseFirestore _db;
 
-        /// <summary>
-        /// Initializes Firestore (idempotent). Safe to call multiple times and concurrently.
-        /// </summary>
-        public Task InitializeAsync()
+        public FirestoreUserDataService()
         {
-            _initTask ??= InitializeInternalAsync();
-            return _initTask;
+            _initialization = new RetryableTask(InitializeInternalAsync);
         }
+
+        /// <summary>Initializes Firestore once. After a failure, call it again to retry.</summary>
+        public Task InitializeAsync() => _initialization.RunAsync();
 
         private async Task InitializeInternalAsync()
         {
-            if (IsInitialized) return;
-
-            MUPLogger.Info("[Firestore] Initializing...");
-
-            // Ensure Firebase Core is initialized first.
             await FirebaseBootstrap.InitializeAsync();
 
             _db = FirebaseFirestore.DefaultInstance;
@@ -50,39 +45,37 @@ namespace MyUnityPackage.Requests
         /// </summary>
         /// <typeparam name="T">Type to deserialize into. Must have the [FirestoreData] attribute.</typeparam>
         /// <returns>The deserialized data, or <c>null</c> if the document does not exist.</returns>
-        /// <exception cref="FirestoreDataException">Thrown when the stored document cannot be converted to <typeparamref name="T"/>.</exception>
+        /// <exception cref="UserBackendException">
+        /// <see cref="UserBackendError.InvalidData"/> when the stored document cannot be converted to
+        /// <typeparamref name="T"/>: usually a renamed or retyped field.
+        /// </exception>
         public async Task<T> LoadDataAsync<T>(string collection, string documentId) where T : class, IFirestoreData
         {
-            EnsureReady();
-            ValidatePath(collection, documentId);
+            string operation = $"Load {collection}/{documentId}";
 
-            MUPLogger.Info($"[Firestore] Loading {collection}/{documentId}...");
-
-            DocumentReference docRef = _db.Collection(collection).Document(documentId);
-            DocumentSnapshot snap = await docRef.GetSnapshotAsync()
-                .WithTimeout(OperationTimeoutMs, $"Load {collection}/{documentId}");
-
-            if (!snap.Exists)
+            return await FirebaseErrors.GuardAsync<T>(operation, async () =>
             {
-                MUPLogger.Warning($"[Firestore] Document {collection}/{documentId} does not exist.");
-                return null;
-            }
+                ValidatePath(collection, documentId);
+                EnsureReady();
+                DocumentSnapshot snapshot = await _db.Collection(collection).Document(documentId).GetSnapshotAsync()
+                    .WithTimeout(OperationTimeoutMs, operation);
 
-            try
-            {
-                T data = snap.ConvertTo<T>();
-                MUPLogger.Info($"[Firestore] Loaded {collection}/{documentId} as {typeof(T).Name}.");
-                return data;
-            }
-            catch (Exception ex)
-            {
-                // A conversion failure usually means the stored schema diverged from T (renamed/retyped field).
-                // Surface a clear, typed error so callers can decide whether to migrate or reset to defaults.
-                MUPLogger.Error($"[Firestore] Failed to convert {collection}/{documentId} to {typeof(T).Name}: {ex.Message}");
-                throw new FirestoreDataException(
-                    $"Document {collection}/{documentId} could not be converted to {typeof(T).Name}. " +
-                    "The stored schema may be out of date — consider a migration keyed on SchemaVersion.", ex);
-            }
+                if (!snapshot.Exists)
+                {
+                    MUPLogger.Info($"[Firestore] Document {collection}/{documentId} does not exist.");
+                    return null;
+                }
+
+                try
+                {
+                    return snapshot.ConvertTo<T>();
+                }
+                catch (Exception ex)
+                {
+                    throw new UserBackendException(UserBackendError.InvalidData,
+                        $"Document {collection}/{documentId} could not be converted to {typeof(T).Name}: {ex.Message}", ex);
+                }
+            });
         }
 
         /// <summary>
@@ -90,6 +83,8 @@ namespace MyUnityPackage.Requests
         /// <see cref="SetOptions.MergeAll"/> so unspecified top-level fields are preserved.
         /// </summary>
         /// <remarks>
+        /// Offline, it throws <see cref="UserBackendError.NoInternet"/> or <see cref="UserBackendError.Timeout"/>,
+        /// but the write is kept on the device and sent when the network is back: nothing is lost.
         /// ⚠ MergeAll merges nested maps rather than replacing them: a key removed on the client is
         /// NOT deleted server-side. For dictionaries/maps that must shrink, delete the field explicitly
         /// (<c>FieldValue.Delete</c>). For counters that change from multiple devices, prefer
@@ -97,18 +92,18 @@ namespace MyUnityPackage.Requests
         /// </remarks>
         public async Task SaveDataAsync<T>(string collection, string documentId, T data) where T : class, IFirestoreData
         {
-            EnsureReady();
-            ValidatePath(collection, documentId);
-            if (data == null)
-                throw new ArgumentNullException(nameof(data));
+            string operation = $"Save {collection}/{documentId}";
 
-            MUPLogger.Info($"[Firestore] Saving {collection}/{documentId} (schemaVersion={data.SchemaVersion})...");
+            await FirebaseErrors.GuardAsync(operation, async () =>
+            {
+                ValidatePath(collection, documentId);
+                if (data == null)
+                    throw new ArgumentNullException(nameof(data));
 
-            DocumentReference docRef = _db.Collection(collection).Document(documentId);
-            await docRef.SetAsync(data, SetOptions.MergeAll)
-                .WithTimeout(OperationTimeoutMs, $"Save {collection}/{documentId}");
-
-            MUPLogger.Info($"[Firestore] Saved {collection}/{documentId}.");
+                EnsureReady();
+                await _db.Collection(collection).Document(documentId).SetAsync(data, SetOptions.MergeAll)
+                    .WithTimeout(OperationTimeoutMs, operation);
+            });
         }
 
         /// <summary>
@@ -117,20 +112,20 @@ namespace MyUnityPackage.Requests
         /// </summary>
         public async Task DeleteDataAsync(string collection, string documentId)
         {
-            EnsureReady();
-            ValidatePath(collection, documentId);
+            string operation = $"Delete {collection}/{documentId}";
 
-            MUPLogger.Info($"[Firestore] Deleting {collection}/{documentId}...");
-
-            DocumentReference docRef = _db.Collection(collection).Document(documentId);
-            await docRef.DeleteAsync()
-                .WithTimeout(OperationTimeoutMs, $"Delete {collection}/{documentId}");
-
-            MUPLogger.Info($"[Firestore] Deleted {collection}/{documentId}.");
+            await FirebaseErrors.GuardAsync(operation, async () =>
+            {
+                ValidatePath(collection, documentId);
+                EnsureReady();
+                await _db.Collection(collection).Document(documentId).DeleteAsync()
+                    .WithTimeout(OperationTimeoutMs, operation);
+            });
         }
 
         /// <summary>
-        /// Fetches all documents from a collection converted to <typeparamref name="T"/>.
+        /// Fetches all documents from a collection converted to <typeparamref name="T"/>. The documents that
+        /// cannot be converted are skipped, with a warning.
         /// </summary>
         /// <remarks>
         /// This performs a collection-wide read. Security Rules must allow the query, otherwise it is
@@ -138,32 +133,30 @@ namespace MyUnityPackage.Requests
         /// </remarks>
         public async Task<List<T>> GetCollectionAsync<T>(string collection) where T : class, IFirestoreData
         {
-            EnsureReady();
-            if (string.IsNullOrWhiteSpace(collection))
-                throw new ArgumentException("collection is null/empty.", nameof(collection));
+            string operation = $"Load collection {collection}";
 
-            MUPLogger.Info($"[Firestore] Fetching collection {collection}...");
-
-            QuerySnapshot snap = await _db.Collection(collection).GetSnapshotAsync()
-                .WithTimeout(OperationTimeoutMs, $"GetCollection {collection}");
-
-            var results = new List<T>(snap.Count);
-            foreach (DocumentSnapshot doc in snap.Documents)
+            return await FirebaseErrors.GuardAsync(operation, async () =>
             {
-                if (!doc.Exists) continue;
-                try
-                {
-                    results.Add(doc.ConvertTo<T>());
-                }
-                catch (Exception ex)
-                {
-                    // Skip malformed documents rather than failing the whole collection read.
-                    MUPLogger.Warning($"[Firestore] Skipping {collection}/{doc.Id}: cannot convert to {typeof(T).Name} ({ex.Message}).");
-                }
-            }
+                ValidateCollection(collection);
+                EnsureReady();
+                QuerySnapshot snapshot = await _db.Collection(collection).GetSnapshotAsync()
+                    .WithTimeout(OperationTimeoutMs, operation);
 
-            MUPLogger.Info($"[Firestore] Fetched {results.Count} document(s) from {collection}.");
-            return results;
+                var results = new List<T>(snapshot.Count);
+                foreach (DocumentSnapshot document in snapshot.Documents)
+                {
+                    try
+                    {
+                        results.Add(document.ConvertTo<T>());
+                    }
+                    catch (Exception ex)
+                    {
+                        MUPLogger.Warning($"[Firestore] Skipping {collection}/{document.Id}: cannot convert to {typeof(T).Name} ({ex.Message}).");
+                    }
+                }
+
+                return results;
+            });
         }
 
         /// <summary>
@@ -172,33 +165,28 @@ namespace MyUnityPackage.Requests
         public string GetIDByCollection(string collection)
         {
             EnsureReady();
-            if (string.IsNullOrWhiteSpace(collection))
-                throw new ArgumentException("collection is null/empty.", nameof(collection));
+            ValidateCollection(collection);
 
             return _db.Collection(collection).Document().Id;
         }
 
         private void EnsureReady()
         {
-            if (!IsInitialized || _db == null)
-                throw new InvalidOperationException("FirestoreUserDataService not initialized. Call InitializeAsync() first.");
+            if (!IsInitialized)
+                throw new UserBackendException(UserBackendError.NotInitialized, "FirestoreUserDataService not initialized.");
         }
 
         private static void ValidatePath(string collection, string documentId)
         {
-            if (string.IsNullOrWhiteSpace(collection))
-                throw new ArgumentException("collection is null/empty.", nameof(collection));
+            ValidateCollection(collection);
             if (string.IsNullOrWhiteSpace(documentId))
                 throw new ArgumentException("documentId is null/empty.", nameof(documentId));
         }
-    }
 
-    /// <summary>
-    /// Thrown when a Firestore document cannot be converted to the requested type
-    /// (usually a schema mismatch). Lets callers distinguish data errors from network errors.
-    /// </summary>
-    public sealed class FirestoreDataException : Exception
-    {
-        public FirestoreDataException(string message, Exception inner) : base(message, inner) { }
+        private static void ValidateCollection(string collection)
+        {
+            if (string.IsNullOrWhiteSpace(collection))
+                throw new ArgumentException("collection is null/empty.", nameof(collection));
+        }
     }
 }

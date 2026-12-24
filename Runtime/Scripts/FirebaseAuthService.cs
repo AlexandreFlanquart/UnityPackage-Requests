@@ -1,38 +1,61 @@
 using System;
+using System.Linq;
 using System.Threading.Tasks;
-using Firebase;
 using Firebase.Auth;
 using Google;
 using MyUnityPackage.Toolkit;
+using UnityEngine;
 
 namespace MyUnityPackage.Requests
 {
     /// <summary>
-    /// Wraps Firebase Authentication (email/password + Google) with a single-flight lock,
-    /// per-operation timeouts and normalized error messages.
+    /// Wraps Firebase Authentication (email/password + Google): one operation at a time, a timeout on each
+    /// network call, and failures thrown as <see cref="UserBackendException"/>.
     /// </summary>
     public sealed class FirebaseAuthService : IDisposable
     {
         private const int OperationTimeoutMs = TaskExtensions.DefaultTimeoutMs;
+        // Shorter than the startup timeout of AccountManager: on a slow network, the cached session must win.
+        private const int StartupReloadTimeoutMs = 5000;
+        private const int MinPasswordLength = 6;
+        private const string PasswordProviderId = "password";
+        private const string GoogleProviderId = "google.com";
 
+        /// <summary>Raised once per sign-in (<c>true</c>) and sign-out (<c>false</c>).</summary>
         public event Action<bool> AuthStateChanged;
 
         public bool IsInitialized { get; private set; }
-        public bool IsSignedIn => _user != null;
-        public string UserId => _user?.UserId;
-        public string Email => _user?.Email;
-        public bool IsEmailVerified => _user?.IsEmailVerified ?? false;
-        public string DisplayName => _user?.DisplayName;
+        public bool IsSignedIn => UserId != null;
+        public string UserId => _authState.UserId;
+        public string Email => GetCurrentUser()?.Email;
+        public bool IsEmailVerified => GetCurrentUser()?.IsEmailVerified ?? false;
+        public string DisplayName => GetCurrentUser()?.DisplayName;
+
+        /// <summary>
+        /// True when the identity is confirmed with a password, false when it is with Google
+        /// (see <see cref="ReauthenticateAsync"/>).
+        /// </summary>
+        public bool HasPassword => HasProvider(PasswordProviderId);
+
+        // The Google Sign-In plugin only has native code for these two platforms, and none in the Editor.
+        private static bool IsGoogleSupported =>
+            Application.platform is RuntimePlatform.Android or RuntimePlatform.IPhonePlayer;
+
+        private bool CanUseGoogle => IsGoogleSupported && !string.IsNullOrWhiteSpace(_webClientId);
+
+        private readonly RetryableTask _initialization;
+        private readonly AuthStateNotifier _authState;
 
         private FirebaseAuth _auth;
-        private FirebaseUser _user;
         private bool _disposed;
-        private Task _initTask;
-
-        private GoogleSignInConfiguration googleConfig;
+        private bool _authBusy;
         private string _webClientId;
 
-        private bool _authBusy;
+        public FirebaseAuthService()
+        {
+            _initialization = new RetryableTask(InitializeInternalAsync);
+            _authState = new AuthStateNotifier(signedIn => AuthStateChanged?.Invoke(signedIn));
+        }
 
         // ---------------------------------------------------------
         // CONFIGURATION
@@ -42,441 +65,356 @@ namespace MyUnityPackage.Requests
         public void SetWebClientId(string id)
         {
             _webClientId = id;
-            MUPLogger.Info($"[FirebaseAuthService] WebClientId set to: {id}");
         }
 
         // ---------------------------------------------------------
         // INITIALISATION
         // ---------------------------------------------------------
 
-        /// <summary>Initializes the auth service (idempotent).</summary>
-        public Task InitializeAsync()
-        {
-            _initTask ??= InitializeInternalAsync();
-            return _initTask;
-        }
+        /// <summary>Initializes the auth service once. After a failure, call it again to retry.</summary>
+        public Task InitializeAsync() => _initialization.RunAsync();
 
         private async Task InitializeInternalAsync()
         {
-            if (IsInitialized) return;
-
-            MUPLogger.Info("[FirebaseAuthService] Initializing...");
-
             await FirebaseBootstrap.InitializeAsync();
+            if (_disposed) return;
 
             _auth = FirebaseAuth.DefaultInstance;
-            _auth.StateChanged += OnAuthStateChanged;
-            _user = _auth.CurrentUser;
-
-            googleConfig = new GoogleSignInConfiguration
-            {
-                WebClientId = _webClientId,
-                RequestIdToken = true,
-                // Without the email scope the Firebase account is created with no email address.
-                RequestEmail = true
-            };
-
-            if (_user != null)
-            {
-                MUPLogger.Info("[FirebaseAuthService] Existing user detected, reloading...");
-
-                // Best-effort: a failed/timed-out reload (e.g. app started offline) must not prevent
-                // initialization — we keep the cached session and let the caller proceed.
-                try
-                {
-                    await ReloadUserAsync();
-                }
-                catch (Exception ex)
-                {
-                    MUPLogger.Warning($"[FirebaseAuthService] Startup reload failed, using cached session: {ex.Message}");
-                }
-            }
+            await ReloadCachedSessionAsync();
+            if (_disposed) return;
 
             IsInitialized = true;
-            MUPLogger.Info("[FirebaseAuthService] Initialization complete.");
-        }
+            // Subscribing calls the handler at once when Firebase already knows the user.
+            _auth.StateChanged += OnAuthStateChanged;
+            RefreshUser();
 
-        // ---------------------------------------------------------
-        // SINGLE-FLIGHT LOCK
-        // ---------------------------------------------------------
+            MUPLogger.Info($"[FirebaseAuthService] Initialized, {(IsSignedIn ? "session restored" : "no session")}.");
+        }
 
         /// <summary>
-        /// Runs <paramref name="action"/> only if no other auth operation is in progress.
-        /// Prevents overlapping sign-in/sign-up/delete calls from racing.
+        /// Refreshes the session restored from the device. Best effort: offline, the cached session is kept.
+        /// A session that can never work again is closed, otherwise the player could not reach the sign-in screen.
         /// </summary>
-        private async Task RunExclusive(Func<Task> action)
+        private async Task ReloadCachedSessionAsync()
         {
-            if (_authBusy)
-            {
-                MUPLogger.Warning("[FirebaseAuthService] Operation blocked: another auth operation is running.");
-                throw new InvalidOperationException("Another authentication operation is already in progress.");
-            }
+            FirebaseUser user = _auth.CurrentUser;
+            if (user == null || Application.internetReachability == NetworkReachability.NotReachable) return;
 
-            _authBusy = true;
             try
             {
-                await action();
+                await user.ReloadAsync().WithTimeout(StartupReloadTimeoutMs, "Startup reload");
             }
-            finally
+            catch (Exception ex) when (FirebaseErrors.IsSessionLost(ex))
             {
-                _authBusy = false;
+                MUPLogger.Warning($"[FirebaseAuthService] Cached session closed, the account is no longer usable: {ex.Message}");
+                _auth.SignOut();
             }
-        }
-
-        // ---------------------------------------------------------
-        // GOOGLE SIGN-IN
-        // ---------------------------------------------------------
-
-        /// <summary>Signs in with Google and exchanges the ID token for a Firebase credential.</summary>
-        public async Task SignInWithGoogleAsync()
-        {
-            EnsureReady();
-
-            if (string.IsNullOrWhiteSpace(_webClientId))
+            catch (Exception ex)
             {
-                MUPLogger.Error("[FirebaseAuthService] Google Sign-In requires a WebClientId. Set it on AccountManager.");
-                throw new InvalidOperationException("Google Sign-In is not configured: missing WebClientId.");
+                MUPLogger.Warning($"[FirebaseAuthService] Startup reload failed, using the cached session: {ex.Message}");
             }
-
-            await RunExclusive(async () =>
-            {
-                MUPLogger.Info("[FirebaseAuthService] Starting Google Sign-In...");
-
-                try
-                {
-                    GoogleSignIn.Configuration = googleConfig;
-
-                    // The native client keeps the last Google account and would reuse it silently
-                    // (Firebase sign-out does not clear it). Forget it so the account picker always opens.
-                    GoogleSignIn.DefaultInstance.SignOut();
-
-                    // No timeout here: this opens the native Google account picker and is driven by the
-                    // user, who may legitimately take longer than a network timeout. Cancelling our await
-                    // while the native UI is still open would leave the flow inconsistent.
-                    GoogleSignInUser googleUser = await GoogleSignIn.DefaultInstance.SignIn();
-
-                    MUPLogger.Info("[FirebaseAuthService] Google token received, signing into Firebase...");
-
-                    var credential = GoogleAuthProvider.GetCredential(googleUser.IdToken, null);
-
-                    _user = await _auth.SignInWithCredentialAsync(credential)
-                        .WithTimeout(OperationTimeoutMs, "Firebase SignInWithCredential");
-
-                    MUPLogger.Info($"[FirebaseAuthService] Google Sign-In success. User: {_user.UserId}");
-                }
-                catch (Exception ex)
-                {
-                    MUPLogger.Error("[FirebaseAuthService] Google Sign-In failed: " + ex.Message);
-                    throw;
-                }
-            });
-        }
-
-        /// <summary>Signs out from both Firebase and Google.</summary>
-        public void SignOutGoogle()
-        {
-            EnsureReady();
-            MUPLogger.Info("[FirebaseAuthService] Signing out from Google...");
-
-            _auth.SignOut();
-            GoogleSignIn.DefaultInstance.SignOut();
-
-            MUPLogger.Info("[FirebaseAuthService] Google Sign-Out complete.");
-        }
-
-        /// <summary>Signs out and revokes the Google authorization for this app.</summary>
-        public void DisconnectGoogle()
-        {
-            EnsureReady();
-            MUPLogger.Info("[FirebaseAuthService] Disconnecting Google account...");
-
-            _auth.SignOut();
-            GoogleSignIn.DefaultInstance.Disconnect();
-
-            MUPLogger.Info("[FirebaseAuthService] Google account disconnected.");
         }
 
         // ---------------------------------------------------------
         // EMAIL / PASSWORD
         // ---------------------------------------------------------
 
-        /// <summary>Creates an email/password account and sends a verification email.</summary>
-        public async Task SignUpEmailAsync(string email, string password)
+        /// <summary>
+        /// Creates an email/password account, signs it in and sends the verification email.
+        /// </summary>
+        /// <returns>
+        /// False when the account was created but the email could not be sent: offer to send it again with
+        /// <see cref="SendEmailVerificationAsync"/>.
+        /// </returns>
+        public async Task<bool> SignUpEmailAsync(string email, string password)
         {
-            EnsureReady();
-            ValidateCredentials(email, password);
+            bool isEmailSent = false;
 
-            await RunExclusive(async () =>
+            await RunExclusiveAsync("Sign-up", async () =>
             {
-                MUPLogger.Info("[FirebaseAuthService] Creating account...");
+                ValidateCredentials(email, password);
+                await _auth.CreateUserWithEmailAndPasswordAsync(email, password)
+                    .WithTimeout(OperationTimeoutMs, "Sign-up");
 
                 try
                 {
-                    var result = await _auth.CreateUserWithEmailAndPasswordAsync(email, password)
-                        .WithTimeout(OperationTimeoutMs, "CreateUser");
-
-                    _user = result.User;
-
-                    MUPLogger.Info("[FirebaseAuthService] Account created. Sending verification email...");
                     await SendEmailVerificationAsync();
+                    isEmailSent = true;
                 }
-                catch (FirebaseException ex)
+                catch (UserBackendException)
                 {
-                    var msg = GetFirebaseErrorMessage(ex);
-                    MUPLogger.Error($"[FirebaseAuthService] SignUp failed: {msg}");
-                    throw new Exception(msg, ex);
+                    // Already logged. The account exists: failing here would make the player sign up again.
                 }
             });
+
+            return isEmailSent;
         }
 
         /// <summary>Signs in with an existing email/password account.</summary>
-        public async Task SignInEmailAsync(string email, string password)
+        public Task SignInEmailAsync(string email, string password)
+            => RunExclusiveAsync("Email sign-in", async () =>
+            {
+                ValidateCredentials(email, password);
+                await _auth.SignInWithEmailAndPasswordAsync(email, password)
+                    .WithTimeout(OperationTimeoutMs, "Email sign-in");
+            });
+
+        /// <summary>Sends a password reset email.</summary>
+        public Task SendPasswordResetEmailAsync(string email)
+            => FirebaseErrors.GuardAsync("Password reset email", async () =>
+            {
+                EnsureReady();
+                await _auth.SendPasswordResetEmailAsync(email)
+                    .WithTimeout(OperationTimeoutMs, "Password reset email");
+            });
+
+        /// <summary>Sends a verification email to the current user.</summary>
+        public Task SendEmailVerificationAsync()
+            => FirebaseErrors.GuardAsync("Verification email", async () =>
+            {
+                await RequireUser().SendEmailVerificationAsync()
+                    .WithTimeout(OperationTimeoutMs, "Verification email");
+            });
+
+        // ---------------------------------------------------------
+        // GOOGLE
+        // ---------------------------------------------------------
+
+        /// <summary>
+        /// Opens the Google account picker, then signs in to Firebase. Closing the picker throws
+        /// <see cref="UserBackendError.Cancelled"/>.
+        /// </summary>
+        public Task SignInWithGoogleAsync()
+            => RunExclusiveAsync("Google sign-in", async () =>
+            {
+                EnsureGoogleAvailable();
+
+                // The native client would silently reuse the last account: forget it so the picker always opens.
+                GetGoogleClient().SignOut();
+
+                Credential credential = await GetGoogleCredentialAsync();
+                await _auth.SignInWithCredentialAsync(credential)
+                    .WithTimeout(OperationTimeoutMs, "Google sign-in");
+            });
+
+        /// <summary>Signs out and revokes the access this app was given to the Google account.</summary>
+        public void DisconnectGoogle()
         {
             EnsureReady();
-            ValidateCredentials(email, password);
-
-            await RunExclusive(async () =>
-            {
-                MUPLogger.Info("[FirebaseAuthService] Signing in...");
-
-                try
-                {
-                    var result = await _auth.SignInWithEmailAndPasswordAsync(email, password)
-                        .WithTimeout(OperationTimeoutMs, "SignIn");
-
-                    _user = result.User;
-
-                    MUPLogger.Info($"[FirebaseAuthService] SignIn success. User: {_user.UserId}");
-                }
-                catch (FirebaseException ex)
-                {
-                    var msg = GetFirebaseErrorMessage(ex);
-                    MUPLogger.Error($"[FirebaseAuthService] SignIn failed: {msg}");
-                    throw new Exception(msg, ex);
-                }
-            });
+            RevokeGoogleAccess();
+            _auth.SignOut();
         }
 
         /// <summary>
-        /// Re-authenticates the current user with their email/password. Required before sensitive
-        /// operations (e.g. account deletion) when the session is too old.
+        /// The native client keeps for good the configuration it is created with, and without one it can no longer
+        /// sign in. Always get it from here, even to sign out.
         /// </summary>
-        public async Task ReauthenticateEmailAsync(string email, string password)
+        private GoogleSignIn GetGoogleClient()
         {
-            if (_user == null)
-                throw new InvalidOperationException("No user signed in.");
-            ValidateCredentials(email, password);
+            GoogleSignIn.Configuration ??= new GoogleSignInConfiguration
+            {
+                WebClientId = _webClientId,
+                RequestIdToken = true,
+                // Without the email scope the Firebase account is created with no email address.
+                RequestEmail = true
+            };
+            return GoogleSignIn.DefaultInstance;
+        }
 
-            MUPLogger.Info("[FirebaseAuthService] Re-authenticating user...");
+        // No timeout: the native account picker waits for the player.
+        private async Task<Credential> GetGoogleCredentialAsync()
+        {
+            GoogleSignInUser googleUser = await GetGoogleClient().SignIn();
+            return GoogleAuthProvider.GetCredential(googleUser.IdToken, null);
+        }
+
+        private void RevokeGoogleAccess()
+        {
+            if (!CanUseGoogle || !HasProvider(GoogleProviderId)) return;
 
             try
             {
-                var credential = EmailAuthProvider.GetCredential(email, password);
-                await _user.ReauthenticateAsync(credential)
-                    .WithTimeout(OperationTimeoutMs, "Reauthenticate");
-                _user = _auth.CurrentUser;
-
-                MUPLogger.Info("[FirebaseAuthService] Re-authentication complete.");
+                GetGoogleClient().Disconnect();
             }
-            catch (FirebaseException ex)
+            catch (Exception ex)
             {
-                var msg = GetFirebaseErrorMessage(ex);
-                MUPLogger.Error($"[FirebaseAuthService] Re-authentication failed: {msg}");
-                throw new Exception(msg, ex);
+                MUPLogger.Warning($"[FirebaseAuthService] Google access not revoked: {ex.Message}");
             }
         }
 
-        /// <summary>Sends a password reset email.</summary>
-        public async Task SendPasswordResetEmailAsync(string email)
+        private void ForgetGoogleAccount()
         {
-            EnsureReady();
-
-            MUPLogger.Info("[FirebaseAuthService] Sending password reset email...");
+            if (!CanUseGoogle) return;
 
             try
             {
-                await _auth.SendPasswordResetEmailAsync(email)
-                    .WithTimeout(OperationTimeoutMs, "PasswordReset");
-                MUPLogger.Info("[FirebaseAuthService] Password reset email sent.");
+                GetGoogleClient().SignOut();
             }
-            catch (FirebaseException ex)
+            catch (Exception ex)
             {
-                var msg = GetFirebaseErrorMessage(ex);
-                MUPLogger.Error($"[FirebaseAuthService] Reset failed: {msg}");
-                throw new Exception(msg, ex);
+                // The Firebase sign-out must go on.
+                MUPLogger.Warning($"[FirebaseAuthService] Google account not forgotten: {ex.Message}");
             }
         }
 
-        /// <summary>Sends a verification email to the current user.</summary>
-        public async Task SendEmailVerificationAsync()
-        {
-            if (_user == null)
-                throw new InvalidOperationException("No user signed in.");
+        // ---------------------------------------------------------
+        // SESSION
+        // ---------------------------------------------------------
 
-            MUPLogger.Info("[FirebaseAuthService] Sending verification email...");
-
-            try
+        /// <summary>
+        /// Confirms the identity of the signed-in user, needed before a sensitive operation such as deleting the
+        /// account. An account with a password uses <paramref name="password"/>, the others go through Google.
+        /// </summary>
+        public Task ReauthenticateAsync(string password = null)
+            => RunExclusiveAsync("Identity confirmation", async () =>
             {
-                await _user.SendEmailVerificationAsync()
-                    .WithTimeout(OperationTimeoutMs, "SendVerification");
-                MUPLogger.Info("[FirebaseAuthService] Verification email sent.");
-            }
-            catch (FirebaseException ex)
-            {
-                var msg = GetFirebaseErrorMessage(ex);
-                MUPLogger.Error($"[FirebaseAuthService] Verification failed: {msg}");
-                throw new Exception(msg, ex);
-            }
-        }
+                FirebaseUser user = RequireUser();
+                Credential credential;
 
-        /// <summary>Reloads the current user from the server (refreshes email-verified state, etc.).</summary>
+                if (HasPassword)
+                {
+                    if (string.IsNullOrEmpty(password))
+                        throw new UserBackendException(UserBackendError.PasswordRequired, "Password is required.");
+
+                    credential = EmailAuthProvider.GetCredential(user.Email, password);
+                }
+                else
+                {
+                    EnsureGoogleAvailable();
+                    credential = await GetGoogleCredentialAsync();
+                }
+
+                await user.ReauthenticateAsync(credential)
+                    .WithTimeout(OperationTimeoutMs, "Identity confirmation");
+            });
+
+        /// <summary>Reloads the current user from the server (refreshes the email-verified state, etc.).</summary>
         public async Task ReloadUserAsync()
         {
-            if (_user == null)
+            if (GetCurrentUser() == null)
             {
                 MUPLogger.Warning("[FirebaseAuthService] No user to reload.");
                 return;
             }
 
-            MUPLogger.Info("[FirebaseAuthService] Reloading user...");
-
-            try
+            await FirebaseErrors.GuardAsync("User reload", async () =>
             {
-                await _user.ReloadAsync().WithTimeout(OperationTimeoutMs, "ReloadUser");
-                _user = _auth.CurrentUser;
-
-                MUPLogger.Info("[FirebaseAuthService] User reloaded.");
-            }
-            catch (FirebaseException ex)
-            {
-                var msg = GetFirebaseErrorMessage(ex);
-                MUPLogger.Error($"[FirebaseAuthService] Reload failed: {msg}");
-                throw new Exception(msg, ex);
-            }
+                await RequireUser().ReloadAsync().WithTimeout(OperationTimeoutMs, "User reload");
+            });
+            RefreshUser();
         }
 
         /// <summary>Updates the current user's display name.</summary>
-        public async Task UpdateDisplayNameAsync(string displayName)
-        {
-            if (_user == null)
-                throw new InvalidOperationException("No user signed in.");
-
-            MUPLogger.Info("[FirebaseAuthService] Updating display name...");
-
-            try
+        public Task UpdateDisplayNameAsync(string displayName)
+            => FirebaseErrors.GuardAsync("Display name update", async () =>
             {
                 var profile = new UserProfile { DisplayName = displayName };
-                await _user.UpdateUserProfileAsync(profile)
-                    .WithTimeout(OperationTimeoutMs, "UpdateProfile");
+                await RequireUser().UpdateUserProfileAsync(profile)
+                    .WithTimeout(OperationTimeoutMs, "Display name update");
+            });
 
-                MUPLogger.Info("[FirebaseAuthService] Display name updated.");
-            }
-            catch (FirebaseException ex)
-            {
-                var msg = GetFirebaseErrorMessage(ex);
-                MUPLogger.Error($"[FirebaseAuthService] Update failed: {msg}");
-                throw new Exception(msg, ex);
-            }
-        }
-
-        /// <summary>Signs the current user out (local session only).</summary>
+        /// <summary>
+        /// Signs the current user out and forgets their Google account, so that the next player of a shared
+        /// device does not get it.
+        /// </summary>
         public void SignOut()
         {
             if (_auth == null) return;
 
             MUPLogger.Info("[FirebaseAuthService] Signing out...");
+            ForgetGoogleAccount();
             _auth.SignOut();
-            MUPLogger.Info("[FirebaseAuthService] SignOut complete.");
         }
+
+        [Obsolete("Use SignOut(), which also forgets the Google account.")]
+        public void SignOutGoogle() => SignOut();
 
         /// <summary>
-        /// Permanently deletes the current Firebase Auth user.
+        /// Revokes the Google access and permanently deletes the current Firebase Auth user, but not their data.
         /// </summary>
         /// <remarks>
-        /// This only deletes the authentication record, not any stored data. Delete backend documents
-        /// BEFORE calling this (see <see cref="AccountManager.DeleteAccountAsync"/>).
+        /// Firebase needs a recent sign-in (<see cref="ReauthenticateAsync"/>). To delete the data as well, in the
+        /// right order, use <see cref="AccountManager.DeleteAccountAsync"/>.
         /// </remarks>
-        /// <exception cref="ReauthenticationRequiredException">
-        /// Thrown when Firebase requires a recent login. Re-authenticate (e.g. via
-        /// <see cref="ReauthenticateEmailAsync"/>) and retry.
-        /// </exception>
-        public async Task DeleteAccountAsync()
-        {
-            if (_user == null)
-                throw new InvalidOperationException("No user signed in.");
-
-            MUPLogger.Info("[FirebaseAuthService] Deleting account...");
-
-            try
+        public Task DeleteAccountAsync()
+            => RunExclusiveAsync("Account deletion", async () =>
             {
-                await _user.DeleteAsync().WithTimeout(OperationTimeoutMs, "DeleteAccount");
-                _user = null;
+                FirebaseUser user = RequireUser();
+                RevokeGoogleAccess();
+                await user.DeleteAsync().WithTimeout(OperationTimeoutMs, "Account deletion");
+            });
 
-                MUPLogger.Info("[FirebaseAuthService] Account deleted.");
-            }
-            catch (FirebaseException ex) when (ex.ErrorCode == (int)AuthError.RequiresRecentLogin)
-            {
-                MUPLogger.Warning("[FirebaseAuthService] Delete requires recent login.");
-                throw new ReauthenticationRequiredException(
-                    "Please sign in again before deleting your account.", ex);
-            }
-            catch (FirebaseException ex)
-            {
-                var msg = GetFirebaseErrorMessage(ex);
-                MUPLogger.Error($"[FirebaseAuthService] Delete failed: {msg}");
-                throw new Exception(msg, ex);
-            }
-        }
+        /// <summary>Returns the current Firebase user, or <c>null</c> if signed out.</summary>
+        public FirebaseUser GetCurrentUser() => _auth?.CurrentUser;
 
         // ---------------------------------------------------------
         // INTERNALS
         // ---------------------------------------------------------
 
-        private void OnAuthStateChanged(object sender, EventArgs e)
+        /// <summary>Runs <paramref name="action"/> only if no other sign-in, sign-up or deletion is in progress.</summary>
+        private async Task RunExclusiveAsync(string operation, Func<Task> action)
+        {
+            if (_authBusy)
+            {
+                MUPLogger.Warning($"[FirebaseAuthService] {operation} blocked: another operation is running.");
+                throw new UserBackendException(UserBackendError.Busy,
+                    "Another authentication operation is already in progress.");
+            }
+
+            EnsureReady();
+
+            _authBusy = true;
+            try
+            {
+                await FirebaseErrors.GuardAsync(operation, action);
+            }
+            finally
+            {
+                _authBusy = false;
+            }
+
+            RefreshUser();
+        }
+
+        private void OnAuthStateChanged(object sender, EventArgs e) => RefreshUser();
+
+        private void RefreshUser()
         {
             if (_disposed) return;
-
-            var previous = _user;
-            _user = _auth.CurrentUser;
-
-            bool changed = previous?.UserId != _user?.UserId;
-
-            if (changed)
-            {
-                MUPLogger.Info($"[FirebaseAuthService] Auth state changed: {(_user != null ? "Signed In" : "Signed Out")}");
-                AuthStateChanged?.Invoke(_user != null);
-            }
+            _authState.Update(_auth.CurrentUser?.UserId);
         }
+
+        private bool HasProvider(string providerId)
+            => GetCurrentUser()?.ProviderData.Any(provider => provider.ProviderId == providerId) ?? false;
+
+        private FirebaseUser RequireUser()
+            => GetCurrentUser() ?? throw new UserBackendException(UserBackendError.NotSignedIn, "No user signed in.");
 
         private void EnsureReady()
         {
-            if (!IsInitialized || _auth == null)
-                throw new InvalidOperationException("FirebaseAuthService not initialized.");
+            if (!IsInitialized)
+                throw new UserBackendException(UserBackendError.NotInitialized, "FirebaseAuthService not initialized.");
+        }
+
+        private void EnsureGoogleAvailable()
+        {
+            if (string.IsNullOrWhiteSpace(_webClientId))
+                throw new UserBackendException(UserBackendError.NotSupported,
+                    "Google Sign-In is not configured: set the Web Client ID on AccountManager.");
+
+            if (!IsGoogleSupported)
+                throw new UserBackendException(UserBackendError.NotSupported,
+                    "Google Sign-In only works on an Android or iOS device.");
         }
 
         private static void ValidateCredentials(string email, string password)
         {
             if (string.IsNullOrWhiteSpace(email))
-                throw new ArgumentException("Email is required.");
+                throw new UserBackendException(UserBackendError.InvalidEmail, "Email is required.");
 
-            if (string.IsNullOrWhiteSpace(password) || password.Length < 6)
-                throw new ArgumentException("Password must be at least 6 characters.");
-        }
-
-        private static string GetFirebaseErrorMessage(FirebaseException ex)
-        {
-            return ex.ErrorCode switch
-            {
-                (int)AuthError.EmailAlreadyInUse => "This email is already in use.",
-                (int)AuthError.InvalidEmail => "Invalid email address.",
-                (int)AuthError.WeakPassword => "Password is too weak.",
-                (int)AuthError.WrongPassword => "Email or password incorrect.",
-                (int)AuthError.UserNotFound => "Email or password incorrect.",
-                (int)AuthError.UserDisabled => "This account is disabled.",
-                (int)AuthError.TooManyRequests => "Too many attempts. Try later.",
-                (int)AuthError.RequiresRecentLogin => "Please sign in again to continue.",
-                _ => ex.Message
-            };
+            if (string.IsNullOrWhiteSpace(password) || password.Length < MinPasswordLength)
+                throw new UserBackendException(UserBackendError.WeakPassword,
+                    $"Password must be at least {MinPasswordLength} characters.");
         }
 
         public void Dispose()
@@ -484,25 +422,8 @@ namespace MyUnityPackage.Requests
             if (_disposed) return;
             _disposed = true;
 
-            MUPLogger.Info("[FirebaseAuthService] Disposing...");
-
             if (_auth != null)
                 _auth.StateChanged -= OnAuthStateChanged;
         }
-
-        /// <summary>Returns the current Firebase user, or <c>null</c> if signed out.</summary>
-        public FirebaseUser GetCurrentUser()
-        {
-            return _auth?.CurrentUser;
-        }
-    }
-
-    /// <summary>
-    /// Thrown by sensitive operations (e.g. account deletion) when Firebase requires the user to have
-    /// signed in recently. Callers should re-authenticate and retry.
-    /// </summary>
-    public sealed class ReauthenticationRequiredException : Exception
-    {
-        public ReauthenticationRequiredException(string message, Exception inner) : base(message, inner) { }
     }
 }

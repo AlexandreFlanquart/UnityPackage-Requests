@@ -14,7 +14,7 @@ namespace MyUnityPackage.Requests
     /// complete server-side. <see cref="WithTimeout{T}"/> therefore only stops waiting on the caller
     /// side — it cancels its own timer and observes the faulted task to avoid unhandled exceptions.
     /// </remarks>
-    public static class TaskExtensions
+    internal static class TaskExtensions
     {
         /// <summary>Default timeout (ms) for a network-bound backend operation.</summary>
         public const int DefaultTimeoutMs = 15000;
@@ -33,7 +33,6 @@ namespace MyUnityPackage.Requests
             if (completed != task)
             {
                 ObserveFault(task, operationName);
-                MUPLogger.Error($"[TaskExtensions] Operation timed out ({operationName ?? "task"}, {timeoutMs}ms).");
                 throw new TimeoutException($"The operation '{operationName ?? "task"}' timed out after {timeoutMs}ms.");
             }
 
@@ -55,7 +54,6 @@ namespace MyUnityPackage.Requests
             if (completed != task)
             {
                 ObserveFault(task, operationName);
-                MUPLogger.Error($"[TaskExtensions] Operation timed out ({operationName ?? "task"}, {timeoutMs}ms).");
                 throw new TimeoutException($"The operation '{operationName ?? "task"}' timed out after {timeoutMs}ms.");
             }
 
