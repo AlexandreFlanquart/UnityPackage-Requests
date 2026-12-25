@@ -1,3 +1,27 @@
+## [Unreleased]
+
+⚠️ Breaking:
+- The accounts and Firestore are only compiled with the `MUP_FIREBASE` scripting define. Migration, **before updating the package**: add `MUP_FIREBASE` in Project Settings > Player > Other Settings, on every platform of the game. Otherwise the game no longer compiles
+- `IFirestoreData`, `IUserDataBackend` and `UserBackendException` moved to the `MyUnityPackage.Requests.Core` assembly, in the same namespace. Migration: only code that has its own asmdef must reference it too
+- A Firestore save replaces each property of the class as a whole, instead of merging the dictionaries key by key. Migration: save complete dictionaries, not only the changed entries
+- `IUserDataBackend`: `GetCollectionAsync` and `GetIDByCollection` are only on `AccountManager`, `SaveDataAsync` ends with the answer of the storage, without a timeout, and `LoadDataAsync` no longer returns the copy of the device. Nothing changes for the callers of `AccountManager`
+
+### Added
+- `SaveSlot<T>`: holds the data of the session and tells the game whether the storage has it (`Saved`, `Pending`, `Stalled`, `Refused`). It follows each write until its answer, brings back the stored version after a refusal, groups the requests, and sends what is waiting when the app goes to the background
+- `SaveSlot<T>.SyncAsync()`: waits for everything to be saved, before a sign-out or from a "Retry" button
+- `LocalUserDataBackend`: saves on the device, in a file or in PlayerPrefs, without Firebase
+- A guest who creates an account keeps their progress (`ifEmpty` of `OpenAsync`)
+- Dependency: `com.unity.nuget.newtonsoft-json`
+
+### Changed
+- Sample: the profile goes through a `SaveSlot`, shows the state of the save, and the sign-out waits for it
+
+### Fixed
+- A key removed from a dictionary no longer comes back at the next load
+- A save refused by the server after 15 s is no longer missed, with a `SaveSlot`
+- A session no longer starts on an old copy, nor on a write that the server will refuse, with a `SaveSlot`
+- No save, even one that does not go through `AccountManager`, can create a document again during the account deletion
+
 ## [1.0.2] - 2026-12-24
 
 ⚠️ Breaking:

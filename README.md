@@ -1,5 +1,6 @@
 # MYUNITYPACKAGE-USERBACKEND
-User accounts (email / password, Google) and data saving for Unity, on top of Firebase Auth and Firestore.
+Data saving for Unity, on the device or in Firestore, and user accounts (email / password, Google) on top of
+Firebase Auth. A game without accounts does not need Firebase.
 
 - 📖 [Guide](Documentation~/Guide.md) (French): setup, sign-in, saving, account deletion, errors, offline
 - 🧩 [Sample scene setup](Documentation~/SampleSceneSetup.md) (French)
@@ -12,7 +13,10 @@ This guide explains how to install this Unity package using the **Unity Package 
 
 Install these first, UPM does not do it for you:
 - [UnityPackage-Toolkit](https://github.com/AlexandreFlanquart/UnityPackage-Toolkit)
-- The Firebase Unity SDK, **Auth** and **Firestore**, with the configuration files of your Firebase project
+- Only for accounts and Firestore:
+  - the Firebase Unity SDK, **Auth** and **Firestore**, with the configuration files of your Firebase project
+  - the **`MUP_FIREBASE`** scripting define, in **Project Settings > Player > Other Settings**, on every platform of
+    the game. Without it, `AccountManager` does not exist
 
 ### 🔹 1. Open the Package Manager
 1. In Unity, go to the **top menu**.
@@ -28,7 +32,7 @@ Install these first, UPM does not do it for you:
 
 ### 🔹 3. Install a Specific Version (Optional)
 If you want to install a specific release, **append the tag** at the end of the URL: <br>
-https://github.com/AlexandreFlanquart/UnityPackage-Requests.git#v1.0.2
+https://github.com/AlexandreFlanquart/UnityPackage-Requests.git#v1.0.3
 
 This ensures you get the exact version you need.
 
@@ -37,7 +41,7 @@ Your package is now installed and ready to use in your Unity project. 🎮🚀
 
 <br>
 
-## 🔒 Security — Firestore Rules (required)
+## 🔒 Security — Firestore Rules (required with Firebase)
 
 The Unity client **cannot** enforce data security: anyone with a valid auth token can call the
 Firestore API directly and bypass every client-side check (age clamping, email-verified gating, …).
@@ -56,7 +60,7 @@ Key guarantees of the reference rules:
 - A collection-wide read of `Users` is rejected (no leaking every account).
 - Server-side field validation (age/description/role) that the client cannot bypass.
 
-## 🔑 Quick start
+## 🔑 Quick start: accounts
 
 Add an `AccountManager` to your scene, then subscribe in a `Start`:
 
@@ -79,34 +83,40 @@ catch (UserBackendException ex) when (ex.Code == UserBackendError.WrongCredentia
 }
 ```
 
-## 💾 Saving your own data classes
+## 💾 Quick start: saves
 
-Any class implementing `IFirestoreData` can be saved/loaded/deleted through `AccountManager`:
+Any class implementing `IFirestoreData` can be saved. A `SaveSlot<T>` holds it during the session:
 
 ```csharp
-[Firebase.Firestore.FirestoreData]
 public sealed class PlayerProgress : IFirestoreData
 {
-    [Firebase.Firestore.FirestoreProperty("schemaVersion")]
-    public int SchemaVersion { get; set; } = 1;   // optional, bump when the shape changes
-
-    [Firebase.Firestore.FirestoreProperty("level")]
     public int Level { get; set; }
-
-    public PlayerProgress() { } // required parameterless constructor
+    public Dictionary<string, int> Inventory { get; set; } = new();
 }
 
-// Save / load the current user's document (Users/{uid}):
-await account.SaveUserDataAsync(progress);
-PlayerProgress loaded = await account.LoadUserDataAsync<PlayerProgress>();
+private readonly SaveSlot<PlayerProgress> _slot = new();
 
-// Or any collection/document (e.g. shared data):
-await account.SaveDataAsync("Leaderboards", id, entry);
+// On the device, as a file (or PlayerPrefs):
+await _slot.OpenAsync(new LocalUserDataBackend(), "Saves", "player");
+
+// Or in Firestore, for the signed-in player (add [FirestoreData] and [FirestoreProperty] to the class):
+await _slot.OpenAsync(account.DataBackend, AccountManager.UsersCollection, account.UserId);
+
+_slot.Data.Level++;
+_slot.RequestSave();
 ```
 
-⚠ `SaveDataAsync` uses `MergeAll`: a key removed from a nested map on the client is **not** deleted
-server-side. Delete such fields explicitly, and prefer `FieldValue.Increment`/transactions for
-counters written from multiple devices.
+The slot never lets the session differ from the storage without the game knowing:
+
+- `OnStateChanged` tells whether the data is `Saved`, `Pending`, `Stalled` (no answer for 10 s) or `Refused`.
+- After a refusal, the version of the server comes back through `OnLoaded`.
+- `await _slot.SyncAsync()` before a sign-out returns false if something is still waiting.
+
+The [guide](Documentation~/Guide.md) (§7) covers the blocking screen, the sign-out and a guest who creates an account.
+
+For other documents, such as a leaderboard, `AccountManager` has `SaveDataAsync`, `LoadDataAsync`,
+`GetCollectionAsync` and `DeleteDataAsync`. Prefer `FieldValue.Increment` or a transaction for counters written from
+multiple devices.
 
 ## 🛠️ Troubleshouting
 If there is an issue, report it to a dev.
