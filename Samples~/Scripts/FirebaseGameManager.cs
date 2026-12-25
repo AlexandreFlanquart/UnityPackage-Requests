@@ -112,7 +112,9 @@ namespace MyUnityPackage.Requests.Samples
         public async Task ShowGameDataAsync()
         {
             MUPLogger.Info("[FirebaseGameManager] Showing game data panel.");
-            await LoadUserDataAsync();
+            // Signed out meanwhile: the login panel is already back.
+            if (!await LoadUserDataAsync()) return;
+
             _uiConnexion.Hide();
             _uiGameData.Show();
         }
@@ -121,7 +123,8 @@ namespace MyUnityPackage.Requests.Samples
         /// Loads the profile of the signed-in player. On failure the slot stays closed, so nothing can be saved over
         /// the real data, and the exception goes to the caller, which shows the error.
         /// </summary>
-        public Task LoadUserDataAsync()
+        /// <returns>False if the player signed out meanwhile.</returns>
+        public Task<bool> LoadUserDataAsync()
             => Slot.OpenAsync(_account.DataBackend, AccountManager.UsersCollection, _account.UserId);
 
         // Also called after a refused save, with the version of the server.

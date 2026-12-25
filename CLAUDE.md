@@ -25,6 +25,7 @@ Documentation~/    Guide and SampleSceneSetup, in French
 ## Core patterns
 
 - **First rule of the saves: the session never holds data that the storage does not have without the game knowing.** Losing a little in a crash is fine, an incoherence is not. `SaveSlot` follows each write until its answer, reloads the stored version after a refusal, and only opens on what the server really has.
+- **`SaveSlot` calls the game in the middle of its own work.** A subscriber may save, close or open again: check `_session` after each event and each `await`. A write starts on the next frame, so that every subscriber of `OnLoaded` has its data back before `beforeSave` reads it.
 - **`IUserDataBackend.SaveDataAsync` has no timeout**: a refusal can come hours later. Only `AccountManager.SaveDataAsync` stops waiting after 15 s.
 - **A server read shows the local writes not answered yet.** Wait for them first (`GetServerSnapshotAsync`), or a session starts on data that the server is about to refuse.
 - **Firestore saves name their fields (`MergeFields`)**: `MergeAll` brings removed dictionary keys back, `Overwrite` erases the fields of a newer version of the game.

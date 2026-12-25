@@ -32,6 +32,9 @@ Pour les comptes et Firestore, en plus :
   Firebase ne gère pas, comme WebGL.
 - Pour Google Sign-In : un **Web Client ID** (console Google Cloud / Firebase).
 
+Sans compte, mais avec l'*External Dependency Manager* (AdMob, par exemple) : il lit aussi les fichiers
+`*Dependencies.xml` de Google Sign-In fournis par le package, et ajoute ses bibliothèques Android et iOS au build.
+
 ---
 
 ## 3. Architecture
@@ -225,11 +228,12 @@ private void OnDestroy() => _slot.Close();
 
 - Pour le joueur connecté, seule l'ouverture change :
   `await _slot.OpenAsync(account.DataBackend, AccountManager.UsersCollection, account.UserId);`
-- Une seule écriture à la fois : les demandes faites pendant qu'elle part sont regroupées dans la suivante. Si
-  l'app passe en arrière-plan, ce qui attend part tout de suite.
+- Les demandes d'une même image sont regroupées, et une seule écriture part à la fois : ce qui est demandé pendant
+  ce temps part dans la suivante. Si l'app passe en arrière-plan, ou au `Close()`, ce qui attend part tout de suite.
 - Des données vivent dans d'autres systèmes (inventaire, quêtes) ? Copie-les juste avant chaque écriture avec
   `new SaveSlot<PlayerProgress>(beforeSave: data => data.Inventory = inventory.ToDictionary())`, et remets-les
-  dans ces systèmes sur `OnLoaded`.
+  dans ces systèmes sur `OnLoaded`, pendant l'événement et non plus tard : une sauvegarde peut partir à l'image
+  suivante. Avant de changer de scène, `await _slot.SyncAsync()`, tant que ces systèmes existent encore.
 - Chaque propriété est remplacée en entier : une clé retirée d'un dictionnaire est effacée. Pour remettre à zéro,
   remets les propriétés de `Data` à leur valeur de départ, puis `RequestSave()`.
 
@@ -239,17 +243,20 @@ private void OnDestroy() => _slot.Close();
 |---|---|---|
 | `Closed` | Rien n'est chargé. | — |
 | `Saved` | Tout est enregistré. | Rien à montrer. |
-| `Pending` | L'envoi est en cours. Jamais vu avec une sauvegarde locale. | Petit indicateur. |
+| `Pending` | L'envoi est en cours. Une seule image avec une sauvegarde locale. | Petit indicateur. |
 | `Stalled` | Pas de réponse depuis 10 s (réglable) : réseau coupé. L'envoi continue. | Avertir, ou écran bloquant. |
 | `Refused` | Le serveur a refusé (`LastError`). Dure jusqu'à la relecture de sa version. | Message, puis `OnLoaded` réaffiche. |
 
-Bouton « Réessayer » de l'écran bloquant :
+Écran bloquant, avec un bouton « Réessayer » qui appelle `_ = _slot.SyncAsync();` :
 
 ```csharp
-if (await _slot.SyncAsync()) HideBlockingScreen();
+private void ShowSaveState(SaveState state)
+    => blockingScreen.SetActive(state is SaveState.Stalled or SaveState.Refused);
 ```
 
-`SyncAsync()` attend que tout soit enregistré, 10 s au plus, et relit la version du serveur après un refus.
+`SyncAsync()` attend que tout soit enregistré, 10 s au plus, et relit la version du serveur après un refus. Elle
+renvoie `false` si ça n'a pas suffi, ou si une sauvegarde vient d'être refusée : ses changements sont perdus, et le
+joueur doit le savoir avant de continuer.
 
 ### d. Avant une déconnexion
 
@@ -257,21 +264,45 @@ Une écriture encore en attente ne partira que si **le même compte** se reconne
 
 ```csharp
 if (!await _slot.SyncAsync() && !await AskLeaveWithoutSaving()) return;
-_account.SignOut();        // puis _slot.Close() dans ton OnSignOut
+_slot.Close();             // avant SignOut : ce qui attend encore part avec le bon compte
+_account.SignOut();
 ```
+
+Appelle aussi `_slot.Close()` dans ton `OnSignOut` : la session peut se terminer sans que le joueur l'ait demandé.
 
 ### e. Un invité crée un compte
 
 ```csharp
 private async void OnSignIn()
 {
-    PlayerProgress guest = _slot.Data;      // null si aucune partie locale n'est ouverte
-    await _slot.OpenAsync(_account.DataBackend, AccountManager.UsersCollection, _account.UserId, ifEmpty: guest);
+    _slot.Close();                          // la partie locale est écrite en entier
+    try
+    {
+        PlayerProgress guest = await LoadGuestAsync();      // relue à chaque essai
+        if (!await _slot.OpenAsync(_account.DataBackend, AccountManager.UsersCollection, _account.UserId, ifEmpty: guest))
+            return;                         // déconnecté entre-temps
 
-    // Compte vide : la partie de l'invité est devenue celle du compte. Efface la copie locale, sinon le prochain
-    // compte créé sur cet appareil la recevrait aussi.
-    if (guest != null && _slot.Data == guest && await _slot.SyncAsync())
-        await _local.DeleteDataAsync("Saves", "player");
+        // Compte vide : la partie de l'invité est devenue celle du compte. Efface la copie locale, sinon le prochain
+        // compte créé sur cet appareil la recevrait aussi. Pas avant la réponse : le serveur peut la refuser.
+        if (guest != null && _slot.Data == guest && await _slot.SyncAsync())
+            await _local.DeleteDataAsync("Saves", "player");
+    }
+    catch (UserBackendException ex)
+    {
+        ShowLoadError(ex.Code);             // avec un bouton qui rappelle OnSignIn
+    }
+}
+
+private async Task<PlayerProgress> LoadGuestAsync()
+{
+    try
+    {
+        return await _local.LoadDataAsync<PlayerProgress>("Saves", "player");   // null s'il n'y en a pas
+    }
+    catch (UserBackendException)
+    {
+        return null;                        // copie illisible : elle ne doit pas bloquer l'accès au compte
+    }
 }
 ```
 
@@ -297,6 +328,7 @@ await account.DeleteDataAsync("Leaderboards", id);
   sauvegarde précédente intacte.
 - Un fichier illisible lève `InvalidData` et reste en place. Pour repartir de zéro : `DeleteDataAsync`, puis `OpenAsync`.
 - Le JSON utilise le nom des propriétés C# : en renommer une perd sa valeur.
+- Une propriété au `set` privé est écrite mais pas relue : ajoute `[Newtonsoft.Json.JsonProperty]`, ou rends-le public.
 - Avec un *Managed Stripping Level* `Medium` ou `High`, ajoute `[UnityEngine.Scripting.Preserve]` sur la classe et
   ses propriétés, car seul Newtonsoft les lit.
 - Rien n'est chiffré : le joueur peut modifier sa sauvegarde.
@@ -330,7 +362,8 @@ await account.DeleteAccountAsync(password, new[]
 - Si un document est refusé (`PermissionDenied`, `Timeout`), les précédents sont déjà effacés et le compte
   existe toujours : relancer la suppression est sans risque. D'où `Users` en dernier.
 - Toutes les sauvegardes sont refusées (`Busy`) pendant la suppression, pour ne pas recréer un document. Avec un
-  `SaveSlot`, appelle `SyncAsync()` puis `Close()` avant la suppression, et rouvre-le si elle échoue.
+  `SaveSlot`, appelle `Close()` avant la suppression, et rouvre-le si elle échoue : après un `Timeout`, le document
+  peut encore être effacé au retour du réseau.
 
 ---
 
@@ -367,10 +400,12 @@ Firestore garde une **persistance locale** activée par défaut :
 
 ## 11. Ajouter un autre stockage
 
-Implémente `IUserDataBackend` (cinq membres) et passe-le à `OpenAsync`. Deux règles à respecter :
+Implémente `IUserDataBackend` (cinq membres) et passe-le à `OpenAsync`. Règles à respecter :
 
-- `LoadDataAsync` ne renvoie `null` que si le document n'existe pas. Dans le doute, elle échoue.
-- `SaveDataAsync` se termine quand le stockage a répondu, sans délai maximum.
+- `LoadDataAsync` ne renvoie `null` que si le document n'existe pas. Dans le doute, elle échoue. Elle répond après
+  les sauvegardes déjà demandées, sinon l'une d'elles changerait le document juste après sa lecture.
+- `SaveDataAsync` lit les données avant de rendre la main, et se termine quand le stockage a répondu, sans délai
+  maximum. Les sauvegardes se font dans l'ordre des appels.
 
 ---
 

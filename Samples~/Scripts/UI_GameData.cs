@@ -104,26 +104,26 @@ namespace MyUnityPackage.Requests.Samples
         // LOAD / SAVE
         // ---------------------------------------------------------
 
-        private async Task OnClickLoadAsync()
+        private Task OnClickLoadAsync() => RunWithUiLockAsync(LoadProfileAsync);
+
+        private async Task LoadProfileAsync()
         {
-            await RunWithUiLockAsync(async () =>
+            try
             {
-                try
-                {
-                    await _gameManager.LoadUserDataAsync();
+                if (await _gameManager.LoadUserDataAsync())
                     ShowFeedback(feedbackText, "Profil chargé.", false);
-                }
-                catch (Exception ex)
-                {
-                    MUPLogger.Error($"[UI_GameData] Load failed: {ex.Message}");
-                    ShowFeedback(feedbackText, "Échec du chargement : " + ex.Message);
-                }
-            });
+            }
+            catch (Exception ex)
+            {
+                MUPLogger.Error($"[UI_GameData] Load failed: {ex.Message}");
+                ShowFeedback(feedbackText, "Échec du chargement : " + ex.Message);
+            }
         }
 
         private void OnClickSave()
         {
-            if (_gameManager.Slot.State == SaveState.Closed)
+            // Refused: the version of the server could not be read again yet.
+            if (_gameManager.Slot.State is SaveState.Closed or SaveState.Refused)
             {
                 ShowFeedback(feedbackText, "Charge d'abord ton profil avant de sauvegarder.");
                 return;
@@ -170,6 +170,8 @@ namespace MyUnityPackage.Requests.Samples
                     return;
                 }
 
+                // First: what is still waiting must leave with this account.
+                _gameManager.Slot.Close();
                 _account.SignOut();
             });
         }
@@ -192,10 +194,13 @@ namespace MyUnityPackage.Requests.Samples
         {
             await RunWithUiLockAsync(async () =>
             {
+                // Without network, the document can be erased long after a failure was announced: the session must not
+                // go on with a profile that is about to disappear.
+                _gameManager.Slot.Close();
+
                 try
                 {
-                    // Confirms the identity, erases the user's document, then deletes the account. The locked UI
-                    // cannot save meanwhile; a game that saves by itself closes its slot first.
+                    // Confirms the identity, erases the user's document, then deletes the account.
                     await _account.DeleteAccountAsync(deletePasswordInputField.text);
                     // OnSignOut triggers FirebaseGameManager.OnUserSignedOut → login panel.
                     HideDeleteConfirm();
@@ -218,6 +223,7 @@ namespace MyUnityPackage.Requests.Samples
                         UserBackendError.NoInternet => "Pas de connexion internet.",
                         _ => "Échec de la suppression : " + ex.Message
                     });
+                    await LoadProfileAsync();
                 }
             });
         }

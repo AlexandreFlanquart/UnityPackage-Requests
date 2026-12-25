@@ -7,14 +7,14 @@
 - `IUserDataBackend`: `GetCollectionAsync` and `GetIDByCollection` are only on `AccountManager`, `SaveDataAsync` ends with the answer of the storage, without a timeout, and `LoadDataAsync` no longer returns the copy of the device. Nothing changes for the callers of `AccountManager`
 
 ### Added
-- `SaveSlot<T>`: holds the data of the session and tells the game whether the storage has it (`Saved`, `Pending`, `Stalled`, `Refused`). It follows each write until its answer, brings back the stored version after a refusal, groups the requests, and sends what is waiting when the app goes to the background
+- `SaveSlot<T>`: holds the data of the session and tells the game whether the storage has it (`Saved`, `Pending`, `Stalled`, `Refused`). It follows each write until its answer, brings back the stored version after a refusal, groups the requests of a frame, and sends what is waiting when the app goes to the background
 - `SaveSlot<T>.SyncAsync()`: waits for everything to be saved, before a sign-out or from a "Retry" button
 - `LocalUserDataBackend`: saves on the device, in a file or in PlayerPrefs, without Firebase
 - A guest who creates an account keeps their progress (`ifEmpty` of `OpenAsync`)
 - Dependency: `com.unity.nuget.newtonsoft-json`
 
 ### Changed
-- Sample: the profile goes through a `SaveSlot`, shows the state of the save, and the sign-out waits for it
+- Sample: the profile goes through a `SaveSlot`, shows the state of the save, the sign-out waits for it, and a failed account deletion loads the profile again
 
 ### Fixed
 - A key removed from a dictionary no longer comes back at the next load

@@ -110,7 +110,7 @@ The slot never lets the session differ from the storage without the game knowing
 
 - `OnStateChanged` tells whether the data is `Saved`, `Pending`, `Stalled` (no answer for 10 s) or `Refused`.
 - After a refusal, the version of the server comes back through `OnLoaded`.
-- `await _slot.SyncAsync()` before a sign-out returns false if something is still waiting.
+- `await _slot.SyncAsync()` before a sign-out returns false if something is still waiting, or was just refused.
 
 The [guide](Documentation~/Guide.md) (§7) covers the blocking screen, the sign-out and a guest who creates an account.
 
