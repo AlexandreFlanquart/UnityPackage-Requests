@@ -1,7 +1,5 @@
-using System.Reflection;
 using System.Threading.Tasks;
 using NUnit.Framework;
-using UnityEngine;
 using UnityEngine.TestTools;
 
 namespace MyUnityPackage.Requests.Tests
@@ -37,21 +35,14 @@ namespace MyUnityPackage.Requests.Tests
         [Test]
         public void AnySave_DuringTheAccountDeletion_IsRefused()
         {
-            var gameObject = new GameObject();
-            try
-            {
-                var account = gameObject.AddComponent<AccountManager>();
-                typeof(AccountManager).GetField("_isDeletingAccount", BindingFlags.Instance | BindingFlags.NonPublic)
-                    .SetValue(account, true);
+            // The refusal is also logged as an error, which would fail the test.
+            LogAssert.ignoreFailingMessages = true;
+            // Refused by the service, not by AccountManager: a SaveSlot writes without going through it.
+            IUserDataBackend backend = new FirestoreUserDataService { IsWriteBlocked = true };
 
-                var error = ErrorOf(account.SaveDataAsync("Users", "A", new Data())) as UserBackendException;
+            var error = ErrorOf(backend.SaveDataAsync("Users", "A", new Data())) as UserBackendException;
 
-                Assert.AreEqual(UserBackendError.Busy, error?.Code);
-            }
-            finally
-            {
-                Object.DestroyImmediate(gameObject);
-            }
+            Assert.AreEqual(UserBackendError.Busy, error?.Code);
         }
 
         private static System.Exception ErrorOf(Task task) => task.Exception?.InnerException;

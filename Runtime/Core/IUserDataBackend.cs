@@ -1,15 +1,14 @@
-using System.Collections.Generic;
 using System.Threading.Tasks;
 
 namespace MyUnityPackage.Requests
 {
     /// <summary>
-    /// Backend-agnostic contract for persisting user/progression data.
+    /// Contract of a storage: <see cref="LocalUserDataBackend"/> on the device, or
+    /// <c>FirestoreUserDataService</c> for a signed-in player. Implement it to add another one.
     /// </summary>
     /// <remarks>
-    /// The package currently ships <see cref="FirestoreUserDataService"/>. Depending on this interface
-    /// (rather than the concrete Firestore service) keeps room for future backends such as Google Play
-    /// Games Saved Games or local <c>PlayerPrefs</c> without changing the callers.
+    /// Every failure is a <see cref="UserBackendException"/>, carried by the returned task.
+    /// Use it through a <see cref="SaveSlot{T}"/>, which tells the game what the storage really has.
     /// </remarks>
     public interface IUserDataBackend
     {
@@ -19,19 +18,23 @@ namespace MyUnityPackage.Requests
         /// <summary>Initializes the backend. Idempotent and safe to call multiple times.</summary>
         Task InitializeAsync();
 
-        /// <summary>Loads a single document and converts it to <typeparamref name="T"/>, or <c>null</c> if absent.</summary>
+        /// <summary>
+        /// Loads what the storage really holds, never an older copy: when it cannot be reached or read, the task
+        /// fails. <c>null</c> only means that the document does not exist.
+        /// </summary>
         Task<T> LoadDataAsync<T>(string collection, string documentId) where T : class, IFirestoreData;
 
-        /// <summary>Creates or updates a single document.</summary>
+        /// <summary>
+        /// Creates or updates a document. Every field of <paramref name="data"/> is replaced as a whole, so a key
+        /// removed from a dictionary is erased.
+        /// </summary>
+        /// <returns>
+        /// Ends when the storage has answered, however long it takes: with a remote storage and no network, it can
+        /// stay pending for hours. It fails only if the data is refused for good.
+        /// </returns>
         Task SaveDataAsync<T>(string collection, string documentId, T data) where T : class, IFirestoreData;
 
         /// <summary>Deletes a single document. A missing document is not treated as an error.</summary>
         Task DeleteDataAsync(string collection, string documentId);
-
-        /// <summary>Loads every document of a collection converted to <typeparamref name="T"/>.</summary>
-        Task<List<T>> GetCollectionAsync<T>(string collection) where T : class, IFirestoreData;
-
-        /// <summary>Generates a new, unused document id for a collection (client-side id allocation).</summary>
-        string GetIDByCollection(string collection);
     }
 }

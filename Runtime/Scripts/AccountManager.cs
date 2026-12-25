@@ -21,7 +21,8 @@ namespace MyUnityPackage.Requests
         private const int MillisecondsPerSecond = 1000;
 
         public FirebaseAuthService AuthService { get; private set; }
-        public IUserDataBackend DataBackend { get; private set; }
+        /// <summary>The database, to open a <see cref="SaveSlot{T}"/> on the data of the signed-in player.</summary>
+        public IUserDataBackend DataBackend => _firestore;
 
         public bool IsInitialized { get; private set; }
         /// <summary>Why the last startup attempt failed, <c>null</c> otherwise.</summary>
@@ -56,15 +57,15 @@ namespace MyUnityPackage.Requests
         [Min(1f)]
         [SerializeField] private float startupTimeoutSeconds = 15f;
 
+        private FirestoreUserDataService _firestore;
         private Task<bool> _startup;
-        private bool _isDeletingAccount;
 
         private void Awake()
         {
             AuthService = new FirebaseAuthService();
             AuthService.SetWebClientId(webClientId);
             AuthService.AuthStateChanged += OnAuthStateChanged;
-            DataBackend = new FirestoreUserDataService();
+            _firestore = new FirestoreUserDataService();
 
             ServiceLocator.AddService<AccountManager>(gameObject);
         }
@@ -176,7 +177,7 @@ namespace MyUnityPackage.Requests
 
         private async Task InitializeServicesAsync()
         {
-            await DataBackend.InitializeAsync();
+            await _firestore.InitializeAsync();
             await AuthService.InitializeAsync();
         }
 
@@ -211,7 +212,11 @@ namespace MyUnityPackage.Requests
         public Task ReloadUserAsync()
             => AuthService.ReloadUserAsync();
 
-        /// <summary>Signs out of Firebase and forgets the Google account.</summary>
+        /// <summary>
+        /// Signs out of Firebase and forgets the Google account, without waiting for the running saves: a write that
+        /// has no answer yet only leaves if the same account signs in again on this device. Call
+        /// <see cref="SaveSlot{T}.SyncAsync"/> first.
+        /// </summary>
         public void SignOut() => AuthService.SignOut();
 
         // ---------------------------------------------------------
@@ -231,33 +236,54 @@ namespace MyUnityPackage.Requests
         public async Task SaveUserDataAsync<T>(T data) where T : class, IFirestoreData
             => await SaveDataAsync(UsersCollection, RequireUserId(), data);
 
-        /// <summary>Loads data for the current user from <c>Users/{uid}</c> (<c>null</c> if absent).</summary>
+        /// <summary>
+        /// Loads data for the current user from <c>Users/{uid}</c> (<c>null</c> if absent). See
+        /// <see cref="LoadDataAsync{T}"/> without network.
+        /// </summary>
         public async Task<T> LoadUserDataAsync<T>() where T : class, IFirestoreData
-            => await DataBackend.LoadDataAsync<T>(UsersCollection, RequireUserId());
+            => await LoadDataAsync<T>(UsersCollection, RequireUserId());
 
+        /// <summary>
+        /// Creates or updates a document. Each property of <typeparamref name="T"/> is replaced as a whole, the other
+        /// fields of the document are kept.
+        /// </summary>
+        /// <exception cref="UserBackendException">
+        /// <see cref="UserBackendError.Timeout"/> or <see cref="UserBackendError.NoInternet"/> without an answer after
+        /// 15 s: the write still goes on, and a refusal that comes later is only logged. For the progress of the
+        /// player, use a <see cref="SaveSlot{T}"/>, which follows each write until its answer.
+        /// </exception>
         public async Task SaveDataAsync<T>(string collection, string documentId, T data)
             where T : class, IFirestoreData
         {
-            // A save during the deletion would create again a document that was just erased.
-            if (_isDeletingAccount)
-                throw new UserBackendException(UserBackendError.Busy, "The account is being deleted.");
-
-            await DataBackend.SaveDataAsync(collection, documentId, data);
+            try
+            {
+                await _firestore.SaveDataAsync(collection, documentId, data)
+                    .WithTimeout(operationName: $"Save {collection}/{documentId}");
+            }
+            catch (TimeoutException ex)
+            {
+                MUPLogger.Warning($"[AccountManager] {ex.Message}");
+                throw FirebaseErrors.ToException(ex);
+            }
         }
 
+        /// <summary>
+        /// Loads a document (<c>null</c> if absent). Without network, returns the copy kept on the device, which may
+        /// be older than the server, or throws <see cref="UserBackendError.NoInternet"/> if there is none.
+        /// </summary>
         public Task<T> LoadDataAsync<T>(string collection, string documentId)
             where T : class, IFirestoreData
-            => DataBackend.LoadDataAsync<T>(collection, documentId);
+            => _firestore.LoadDataOrCachedAsync<T>(collection, documentId);
 
         public Task DeleteDataAsync(string collection, string documentId)
-            => DataBackend.DeleteDataAsync(collection, documentId);
+            => _firestore.DeleteDataAsync(collection, documentId);
 
         public Task<List<T>> GetCollectionAsync<T>(string collection)
             where T : class, IFirestoreData
-            => DataBackend.GetCollectionAsync<T>(collection);
+            => _firestore.GetCollectionAsync<T>(collection);
 
         public string GetIDByCollection(string collection)
-            => DataBackend.GetIDByCollection(collection);
+            => _firestore.GetIDByCollection(collection);
 
         // ---------------------------------------------------------
         // ACCOUNT DELETION (identity, then data, then account)
@@ -283,26 +309,27 @@ namespace MyUnityPackage.Requests
         /// <remarks>
         /// If the network drops while the documents are being erased, it throws
         /// <see cref="UserBackendError.Timeout"/> but Firestore still erases them when the network is back.
+        /// Every save is refused during the deletion: close your <see cref="SaveSlot{T}"/> first.
         /// </remarks>
         public async Task DeleteAccountAsync(string password = null,
             IEnumerable<(string collection, string documentId)> documentsToPurge = null)
         {
-            if (_isDeletingAccount)
+            if (_firestore.IsWriteBlocked)
                 throw new UserBackendException(UserBackendError.Busy, "The account is already being deleted.");
 
             string uid = RequireUserId();
             List<(string collection, string documentId)> documents = documentsToPurge?.ToList()
                 ?? new List<(string collection, string documentId)> { (UsersCollection, uid) };
 
-            _isDeletingAccount = true;
+            _firestore.IsWriteBlocked = true;
             try
             {
-                await DeleteInOrderAsync(() => AuthService.ReauthenticateAsync(password), documents, DataBackend,
+                await DeleteInOrderAsync(() => AuthService.ReauthenticateAsync(password), documents, _firestore,
                     () => DeleteUserAsync(uid));
             }
             finally
             {
-                _isDeletingAccount = false;
+                _firestore.IsWriteBlocked = false;
             }
         }
 
@@ -388,7 +415,7 @@ namespace MyUnityPackage.Requests
         // ---------------------------------------------------------
 
         [Obsolete("Use DataBackend.")]
-        public FirestoreUserDataService FirestoreService => DataBackend as FirestoreUserDataService;
+        public FirestoreUserDataService FirestoreService => _firestore;
 
         [Obsolete("Use SignOut(), which also forgets the Google account.")]
         public void SignOutGoogle() => SignOut();

@@ -112,9 +112,6 @@ namespace MyUnityPackage.Requests.Tests
                 => throw new NotSupportedException();
             public Task SaveDataAsync<T>(string collection, string documentId, T data) where T : class, IFirestoreData
                 => throw new NotSupportedException();
-            public Task<List<T>> GetCollectionAsync<T>(string collection) where T : class, IFirestoreData
-                => throw new NotSupportedException();
-            public string GetIDByCollection(string collection) => throw new NotSupportedException();
         }
     }
 }
