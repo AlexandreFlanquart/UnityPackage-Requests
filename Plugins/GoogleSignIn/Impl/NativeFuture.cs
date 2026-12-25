@@ -14,6 +14,7 @@
 //    limitations under the License.
 // </copyright>
 
+#if UNITY_ANDROID
 namespace Google.Impl {
   using System;
   using System.Runtime.InteropServices;
@@ -100,3 +101,4 @@ namespace Google.Impl {
     }
   }
 }
+#endif

@@ -14,6 +14,8 @@
 //    limitations under the License.
 // </copyright>
 
+// UserBackend: without native code, these imports would break the link of an iOS or IL2CPP desktop build.
+#if UNITY_ANDROID
 namespace Google.Impl {
   using System;
   using System.Collections.Generic;
@@ -185,3 +187,4 @@ namespace Google.Impl {
     }
   }
 }
+#endif

@@ -49,7 +49,9 @@ namespace Google {
   /// </remarks>
   public class GoogleSignIn {
 
-#if !UNITY_ANDROID && !UNITY_IOS
+// UserBackend: Android only. The iOS native code of this plugin needs GoogleSignIn 4, which cannot be installed
+// next to Firebase 12.
+#if !UNITY_ANDROID
   static GoogleSignIn() {
     Debug.LogError("This platform is not supported");
   }
@@ -87,7 +89,7 @@ namespace Google {
     public static GoogleSignIn DefaultInstance {
       get {
         if (theInstance == null) {
-#if UNITY_ANDROID || UNITY_IOS
+#if UNITY_ANDROID
           theInstance = new GoogleSignIn(new GoogleSignInImpl(Configuration));
 #else
           theInstance = new GoogleSignIn(null);
@@ -100,7 +102,7 @@ namespace Google {
       }
     }
 
-    internal GoogleSignIn(GoogleSignInImpl impl) {
+    internal GoogleSignIn(ISignInImpl impl) {
       this.impl = impl;
     }
 
