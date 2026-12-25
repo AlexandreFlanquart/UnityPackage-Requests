@@ -39,6 +39,8 @@ namespace MyUnityPackage.Requests.Samples
         private AccountManager _account;
         private FirebaseGameManager _gameManager;
         private User _user;
+        private SaveState _lastSaveState;
+        private bool _canLeaveUnsaved;
 
         protected override void Start()
         {
@@ -56,19 +58,25 @@ namespace MyUnityPackage.Requests.Samples
             }
 
             // Button listeners
-            if (signOutButton) signOutButton.onClick.AddListener(() => _account.SignOut());
+            if (signOutButton) signOutButton.onClick.AddListener(() => _ = OnClickSignOutAsync());
             if (loadProfileButton) loadProfileButton.onClick.AddListener(() => _ = OnClickLoadAsync());
-            if (saveProfileButton) saveProfileButton.onClick.AddListener(() => _ = OnClickSaveAsync());
+            if (saveProfileButton) saveProfileButton.onClick.AddListener(OnClickSave);
             if (deleteAccountButton) deleteAccountButton.onClick.AddListener(OnClickDeleteRequested);
             if (confirmDeleteButton) confirmDeleteButton.onClick.AddListener(() => _ = OnClickDeleteConfirmedAsync());
             if (cancelDeleteButton) cancelDeleteButton.onClick.AddListener(HideDeleteConfirm);
 
             HideDeleteConfirm();
+            _gameManager.Slot.OnStateChanged += OnSaveStateChanged;
 
             // Field change listeners (in-memory only; persisted on Save)
             if (ageInputField) ageInputField.onEndEdit.AddListener(OnAgeChanged);
             if (roleDropdown) roleDropdown.onValueChanged.AddListener(OnRoleChanged);
             if (descriptionInputField) descriptionInputField.onEndEdit.AddListener(OnDescriptionChanged);
+        }
+
+        private void OnDestroy()
+        {
+            if (_gameManager != null) _gameManager.Slot.OnStateChanged -= OnSaveStateChanged;
         }
 
         public void LoadData(User user)
@@ -113,35 +121,56 @@ namespace MyUnityPackage.Requests.Samples
             });
         }
 
-        private async Task OnClickSaveAsync()
+        private void OnClickSave()
         {
-            // Never overwrite the server with data we did not successfully load first
-            // (guards against saving defaults or a previous account's data).
-            if (!_gameManager.IsUserDataLoaded)
+            if (_gameManager.Slot.State == SaveState.Closed)
             {
                 ShowFeedback(feedbackText, "Charge d'abord ton profil avant de sauvegarder.");
                 return;
             }
 
+            // The answer comes to OnSaveStateChanged, even long after.
+            _gameManager.Slot.RequestSave();
+        }
+
+        private void OnSaveStateChanged(SaveState state)
+        {
+            SaveState previous = _lastSaveState;
+            _lastSaveState = state;
+            _canLeaveUnsaved = false;
+
+            switch (state)
+            {
+                case SaveState.Pending:
+                    ShowFeedback(feedbackText, "Sauvegarde en cours...", false);
+                    break;
+                // A game that must not go on unsaved shows a blocking screen here, with a button that calls SyncAsync.
+                case SaveState.Stalled:
+                    ShowFeedback(feedbackText, "Pas encore sauvegardé : vérifie ta connexion.");
+                    break;
+                case SaveState.Refused:
+                    ShowFeedback(feedbackText, "Sauvegarde refusée. Retour au dernier profil enregistré.");
+                    break;
+                // Not after a refusal, whose message must stay, nor after a loading.
+                case SaveState.Saved when previous is SaveState.Pending or SaveState.Stalled:
+                    ShowFeedback(feedbackText, "Profil sauvegardé.", false);
+                    break;
+            }
+        }
+
+        private async Task OnClickSignOutAsync()
+        {
             await RunWithUiLockAsync(async () =>
             {
-                try
+                // Signed out, a save still waiting would only leave the day this account comes back on this device.
+                if (!_canLeaveUnsaved && !await _gameManager.Slot.SyncAsync())
                 {
-                    await _account.SaveUserDataAsync(_user.userData);
-                    ShowFeedback(feedbackText, "Profil sauvegardé.", false);
+                    _canLeaveUnsaved = true;
+                    ShowFeedback(feedbackText, "Profil pas encore sauvegardé. Appuie encore pour te déconnecter quand même.");
+                    return;
                 }
-                catch (UserBackendException ex) when (ex.Code is UserBackendError.NoInternet or UserBackendError.Timeout)
-                {
-                    // Firestore offline persistence: the write is cached locally and will sync when
-                    // the connection is back — this is not a data loss.
-                    MUPLogger.Warning("[UI_GameData] Save timed out (likely offline); write is queued locally.");
-                    ShowFeedback(feedbackText, "Sauvegardé localement. Synchronisation dès le retour du réseau.", false);
-                }
-                catch (Exception ex)
-                {
-                    MUPLogger.Error($"[UI_GameData] Save failed: {ex.Message}");
-                    ShowFeedback(feedbackText, "Échec de la sauvegarde : " + ex.Message);
-                }
+
+                _account.SignOut();
             });
         }
 
@@ -165,7 +194,8 @@ namespace MyUnityPackage.Requests.Samples
             {
                 try
                 {
-                    // Confirms the identity, erases the user's document, then deletes the account.
+                    // Confirms the identity, erases the user's document, then deletes the account. The locked UI
+                    // cannot save meanwhile; a game that saves by itself closes its slot first.
                     await _account.DeleteAccountAsync(deletePasswordInputField.text);
                     // OnSignOut triggers FirebaseGameManager.OnUserSignedOut → login panel.
                     HideDeleteConfirm();

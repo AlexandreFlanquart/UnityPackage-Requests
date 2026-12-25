@@ -14,6 +14,9 @@ namespace MyUnityPackage.Requests.Samples
         [SerializeField] private TextMeshProUGUI startupErrorText;
         [SerializeField] private Button retryButton;
 
+        /// <summary>Profile of the signed-in player, at <c>Users/{uid}</c>. Closed when nobody is signed in.</summary>
+        public SaveSlot<UserData> Slot { get; } = new();
+
         private AccountManager _account;
         private UI_Connexion _uiConnexion;
         private UI_GameData _uiGameData;
@@ -29,6 +32,7 @@ namespace MyUnityPackage.Requests.Samples
             _account.OnSignOut += OnUserSignedOut;
             _account.OnInitialized += OnAccountInitialized;
             _account.OnInitializationFailed += OnAccountInitializationFailed;
+            Slot.OnLoaded += OnProfileLoaded;
 
             retryButton.onClick.AddListener(OnClickRetry);
             startupErrorPanel.SetActive(false);
@@ -36,6 +40,9 @@ namespace MyUnityPackage.Requests.Samples
 
         private void OnDestroy()
         {
+            Slot.OnLoaded -= OnProfileLoaded;
+            Slot.Close();
+
             if (_account != null)
             {
                 _account.OnSignOut -= OnUserSignedOut;
@@ -43,12 +50,6 @@ namespace MyUnityPackage.Requests.Samples
                 _account.OnInitializationFailed -= OnAccountInitializationFailed;
             }
         }
-
-        /// <summary>
-        /// True only after a successful load of the current user's data. Callers should refuse to save
-        /// while this is false, otherwise they might write stale/previous-account data.
-        /// </summary>
-        public bool IsUserDataLoaded { get; private set; }
 
         private async void OnAccountInitialized()
         {
@@ -101,7 +102,7 @@ namespace MyUnityPackage.Requests.Samples
             MUPLogger.Info("[FirebaseGameManager] User signed out. Showing login panel.");
 
             // Clear in-memory data so the next account never inherits this one's data.
-            IsUserDataLoaded = false;
+            Slot.Close();
             _user.Reset();
 
             _uiGameData.Hide();
@@ -117,29 +118,17 @@ namespace MyUnityPackage.Requests.Samples
         }
 
         /// <summary>
-        /// Loads the current user's data into <see cref="User"/> and refreshes the UI.
-        /// On success <see cref="IsUserDataLoaded"/> becomes true; on failure it stays false and the
-        /// exception propagates so the caller can show an error instead of silently keeping stale data.
+        /// Loads the profile of the signed-in player. On failure the slot stays closed, so nothing can be saved over
+        /// the real data, and the exception goes to the caller, which shows the error.
         /// </summary>
-        public async Task LoadUserDataAsync()
+        public Task LoadUserDataAsync()
+            => Slot.OpenAsync(_account.DataBackend, AccountManager.UsersCollection, _account.UserId);
+
+        // Also called after a refused save, with the version of the server.
+        private void OnProfileLoaded(UserData userData)
         {
-            MUPLogger.Info("[FirebaseGameManager] Loading user data...");
-            IsUserDataLoaded = false;
-
-            UserData userData = await _account.LoadUserDataAsync<UserData>();
-
-            // No document yet (new account) → start from defaults instead of keeping stale data.
-            if (userData == null)
-            {
-                MUPLogger.Info("[FirebaseGameManager] No user data found. Using defaults.");
-                userData = new UserData();
-            }
-
             _user.LoadData(userData);
             _uiGameData.LoadData(_user);
-            IsUserDataLoaded = true;
-
-            MUPLogger.Info("[FirebaseGameManager] User data loaded.");
         }
     }
 }
