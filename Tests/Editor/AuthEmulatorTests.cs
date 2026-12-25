@@ -24,6 +24,7 @@ namespace MyUnityPackage.Requests.Tests
         private const string Port = "9099";
         private const string ProjectId = "demo-userbackend";
         private const string Password = "secret1";
+        private const string Name = "Test Player";
         private const string Google = "google.com";
         private const string Apple = "apple.com";
 
@@ -69,13 +70,48 @@ namespace MyUnityPackage.Requests.Tests
         [TestCase(Apple)]
         public async Task Guest_WithANewAccount_KeepsTheirId(string provider)
         {
+            string email = NewEmail();
             string guestId = await SignInAsGuestAsync();
 
-            await SignInOrLinkAsync(provider, NewEmail());
+            await SignInOrLinkAsync(provider, email);
+            await _service.ReloadUserAsync();
 
             Assert.AreEqual(guestId, _service.UserId);
             Assert.IsFalse(_service.IsAnonymous);
+            Assert.AreEqual(email, _service.Email);
+            Assert.IsTrue(_service.IsEmailVerified);
+            Assert.AreEqual(Name, _service.DisplayName);
             CollectionAssert.AreEqual(new[] { true }, _events);
+        }
+
+        [Test]
+        public async Task Guest_WhoCreatedAnAccountMeanwhile_IsNotMovedToTheExistingOne()
+        {
+            string email = NewEmail();
+            await SignInOrLinkAsync(Google, email);
+            _auth.SignOut();
+            string guestId = await SignInAsGuestAsync();
+            Assert.AreEqual(UserBackendError.AccountAlreadyExists,
+                await ErrorOfAsync(() => SignInOrLinkAsync(Google, email)));
+            await SignInOrLinkAsync(Apple, NewEmail());
+
+            Assert.AreEqual(UserBackendError.Unknown, await ErrorOfAsync(_service.SignInToExistingAccountAsync));
+            Assert.AreEqual(guestId, _service.UserId);
+        }
+
+        [TestCase(Google)]
+        [TestCase(Apple)]
+        public async Task Guest_WithTheEmailOfAPasswordAccount_StaysAGuest(string provider)
+        {
+            string email = NewEmail();
+            await _service.SignUpEmailAsync(email, Password);
+            _auth.SignOut();
+            string guestId = await SignInAsGuestAsync();
+
+            Assert.AreEqual(UserBackendError.EmailAlreadyInUse,
+                await ErrorOfAsync(() => SignInOrLinkAsync(provider, email)));
+            Assert.AreEqual(guestId, _service.UserId);
+            Assert.IsTrue(_service.IsAnonymous);
         }
 
         [TestCase(Google)]
@@ -94,6 +130,9 @@ namespace MyUnityPackage.Requests.Tests
             Assert.IsTrue(_service.IsAnonymous);
             _events.Clear();
 
+            // The player takes their time to answer: the native memory of the refused link must survive it.
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
             await _service.SignInToExistingAccountAsync();
 
             Assert.AreEqual(existingId, _service.UserId);
@@ -150,7 +189,7 @@ namespace MyUnityPackage.Requests.Tests
         private Task SignInOrLinkAsync(string provider, string email)
         {
             // The emulator accepts the content of a token in place of a signed one.
-            string token = $"{{\"sub\": \"{email}\", \"email\": \"{email}\", \"email_verified\": true}}";
+            string token = $"{{\"sub\": \"{email}\", \"email\": \"{email}\", \"email_verified\": true, \"name\": \"{Name}\"}}";
             Credential credential = provider == Google
                 ? GoogleAuthProvider.GetCredential(token, null)
                 : OAuthProvider.GetCredential(Apple, token, "nonce", null);

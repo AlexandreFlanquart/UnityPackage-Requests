@@ -30,7 +30,19 @@ namespace MyUnityPackage.Requests
         public string UserId => _authState.UserId;
         public string Email => GetCurrentUser()?.Email;
         public bool IsEmailVerified => GetCurrentUser()?.IsEmailVerified ?? false;
-        public string DisplayName => GetCurrentUser()?.DisplayName;
+
+        public string DisplayName
+        {
+            get
+            {
+                FirebaseUser user = GetCurrentUser();
+                if (user == null || !string.IsNullOrEmpty(user.DisplayName)) return user?.DisplayName;
+
+                // Firebase leaves the name of a former guest with their Google account only.
+                return user.ProviderData.Select(provider => provider.DisplayName)
+                    .FirstOrDefault(name => !string.IsNullOrEmpty(name)) ?? user.DisplayName;
+            }
+        }
 
         /// <summary>True for a guest: an account that only exists on this device, until a sign-up or a sign-in.</summary>
         public bool IsAnonymous => GetCurrentUser()?.IsAnonymous ?? false;
@@ -59,6 +71,8 @@ namespace MyUnityPackage.Requests
         private string _webClientId;
         // The account that a guest has just chosen, and that already exists.
         private Credential _existingAccount;
+        // Never read, but keep it: the credential above can live in its native memory, freed with this exception.
+        private FirebaseAccountLinkException _existingAccountOwner;
 
         public FirebaseAuthService()
         {
@@ -66,6 +80,7 @@ namespace MyUnityPackage.Requests
             _authState = new AuthStateNotifier(signedIn =>
             {
                 _existingAccount = null;
+                _existingAccountOwner = null;
                 AuthStateChanged?.Invoke(signedIn);
             });
         }
@@ -153,7 +168,8 @@ namespace MyUnityPackage.Requests
         public Task SignInToExistingAccountAsync()
             => RunExclusiveAsync("Existing account sign-in", async () =>
             {
-                if (_existingAccount == null)
+                // No longer a guest: they created an account in the meantime, and must not leave it by surprise.
+                if (_existingAccount == null || !IsAnonymous)
                     throw new UserBackendException(UserBackendError.Unknown,
                         "No existing account: only call this after an AccountAlreadyExists error.");
 
@@ -182,6 +198,7 @@ namespace MyUnityPackage.Requests
                 // Apple refuses the same credential twice: Firebase then gives another one with the error.
                 Credential updated = ex.UserInfo?.UpdatedCredential;
                 _existingAccount = updated != null && updated.IsValid() ? updated : credential;
+                _existingAccountOwner = ex;
                 throw;
             }
         }
