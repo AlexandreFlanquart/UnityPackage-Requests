@@ -3,6 +3,7 @@
     "rootNamespace": "",
     "references": [
         "MyUnityPackage.Requests",
+        "MyUnityPackage.Requests.Core",
         "UnityEngine.TestRunner",
         "UnityEditor.TestRunner"
     ],
@@ -20,7 +21,8 @@
     ],
     "autoReferenced": false,
     "defineConstraints": [
-        "UNITY_INCLUDE_TESTS"
+        "UNITY_INCLUDE_TESTS",
+        "MUP_FIREBASE"
     ],
     "versionDefines": [],
     "noEngineReferences": false

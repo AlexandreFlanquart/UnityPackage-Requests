@@ -2,6 +2,7 @@
     "name": "MyUnityPackage.Requests",
     "rootNamespace": "",
     "references": [
+        "MyUnityPackage.Requests.Core",
         "GUID:b54b67bb94f21ea4aa2feee402050eb2",
         "GUID:8180e356022cba54686d96fb3a0401e9",
         "Firebase.Auth",
@@ -13,7 +14,9 @@
     "overrideReferences": false,
     "precompiledReferences": [],
     "autoReferenced": true,
-    "defineConstraints": [],
+    "defineConstraints": [
+        "MUP_FIREBASE"
+    ],
     "versionDefines": [],
     "noEngineReferences": false
 }

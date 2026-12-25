@@ -8,7 +8,9 @@
     "overrideReferences": false,
     "precompiledReferences": [],
     "autoReferenced": true,
-    "defineConstraints": [],
+    "defineConstraints": [
+        "MUP_FIREBASE"
+    ],
     "versionDefines": [],
     "noEngineReferences": false
 }

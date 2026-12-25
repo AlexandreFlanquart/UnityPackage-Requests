@@ -1,0 +1,18 @@
+{
+    "name": "MyUnityPackage.Requests.Core",
+    "rootNamespace": "",
+    "references": [
+        "GUID:b54b67bb94f21ea4aa2feee402050eb2"
+    ],
+    "includePlatforms": [],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": true,
+    "precompiledReferences": [
+        "Newtonsoft.Json.dll"
+    ],
+    "autoReferenced": true,
+    "defineConstraints": [],
+    "versionDefines": [],
+    "noEngineReferences": false
+}
