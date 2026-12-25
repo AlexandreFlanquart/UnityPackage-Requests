@@ -20,6 +20,7 @@ namespace MyUnityPackage.Requests.Tests
         private List<SaveState> _states;
         private List<int> _shownLevels;
         private List<TaskCompletionSource<bool>> _delays;
+        private TaskCompletionSource<bool> _frame;
 
         [SetUp]
         public void SetUp()
@@ -30,12 +31,15 @@ namespace MyUnityPackage.Requests.Tests
 
             _backend = new FakeBackend();
             _delays = new List<TaskCompletionSource<bool>>();
+            _frame = null;
             _slot = NewSlot();
         }
 
         [TearDown]
         public void TearDown()
         {
+            // An answer still missing is not the subject of the test.
+            LogAssert.ignoreFailingMessages = true;
             _slot.Close();
             SynchronizationContext.SetSynchronizationContext(_context);
         }
@@ -119,6 +123,38 @@ namespace MyUnityPackage.Requests.Tests
             Assert.AreEqual(7, _backend.Stored);
         }
 
+        // The game keeps the save of the device as long as this returns false.
+        [Test]
+        public void Guest_RefusedByTheStorage_IsNotAnnouncedAsSaved()
+        {
+            _slot.OpenAsync(_backend, "Users", "A", ifEmpty: new Progress { Level = 7 });
+
+            Task<bool> sync = _slot.SyncAsync();
+            _backend.Refuse(0);
+
+            Assert.IsFalse(sync.Result);
+            Assert.AreEqual(SaveState.Saved, _slot.State);
+            Assert.AreEqual(0, _slot.Data.Level);
+        }
+
+        [Test]
+        public void OpenFromASubscriberOfClosed_Wins()
+        {
+            Open(storedLevel: 1);
+            Task<bool> inner = null;
+            _slot.OnStateChanged += state =>
+            {
+                if (state == SaveState.Closed) inner ??= _slot.OpenAsync(_backend, "Users", "B");
+            };
+
+            Task<bool> outer = _slot.OpenAsync(_backend, "Users", "C");
+            Save(level: 2);
+
+            Assert.IsTrue(inner.Result);
+            Assert.IsFalse(outer.Result);
+            CollectionAssert.AreEqual(new[] { "B" }, _backend.SentIds);
+        }
+
         [Test]
         public void Guest_WithAnExistingAccount_GetsTheDataOfTheAccount()
         {
@@ -147,16 +183,36 @@ namespace MyUnityPackage.Requests.Tests
         }
 
         [Test]
-        public void Save_FinishedAtOnce_IsNeverPending()
+        public void ChangesOfAFrame_GoTogether()
         {
             Open(storedLevel: 1);
             _backend.AnswersAtOnce = true;
-            _states.Clear();
+            HoldFrame();
 
             Save(level: 2);
+            Save(level: 3);
+            Assert.AreEqual(SaveState.Pending, _slot.State);
+            CollectionAssert.IsEmpty(_backend.Writes);
 
-            Assert.AreEqual(2, _backend.Stored);
-            CollectionAssert.IsEmpty(_states);
+            EndFrame();
+            CollectionAssert.AreEqual(new[] { 3 }, _backend.SentLevels);
+            Assert.AreEqual(SaveState.Saved, _slot.State);
+        }
+
+        [Test]
+        public void SaveRequestedWhileLoading_WaitsForTheOtherSubscribers()
+        {
+            int quests = 0;
+            _slot = NewSlot(data => data.Level = quests);
+            _slot.OnLoaded += _ => _slot.RequestSave();
+            _slot.OnLoaded += data => quests = data.Level;
+            _backend.AnswersAtOnce = true;
+            HoldFrame();
+
+            Open(storedLevel: 4);
+            EndFrame();
+
+            CollectionAssert.AreEqual(new[] { 4 }, _backend.SentLevels);
         }
 
         [Test]
@@ -226,6 +282,92 @@ namespace MyUnityPackage.Requests.Tests
             _backend.Accept(1);
             Assert.AreEqual(SaveState.Saved, _slot.State);
             Assert.AreEqual(2, _backend.Writes.Count);
+        }
+
+        [Test]
+        public void InTheBackground_TheChangeOfThisFrameIsSentAtOnce()
+        {
+            Open(storedLevel: 1);
+            HoldFrame();
+            Save(level: 2);
+
+            _slot.OnFocusChanged(false);
+            CollectionAssert.AreEqual(new[] { 2 }, _backend.SentLevels);
+
+            _backend.Accept(0);
+            EndFrame();
+            Assert.AreEqual(1, _backend.Writes.Count);
+            Assert.AreEqual(SaveState.Saved, _slot.State);
+        }
+
+        // OnApplicationPause comes after the loss of focus, and the next frame only when the player is back.
+        [Test]
+        public void SaveRequestedInTheBackground_IsSentAtOnce()
+        {
+            Open(storedLevel: 1);
+            HoldFrame();
+            _slot.OnFocusChanged(false);
+
+            Save(level: 2);
+            CollectionAssert.AreEqual(new[] { 2 }, _backend.SentLevels);
+
+            _backend.Accept(0);
+            EndFrame();
+            Assert.AreEqual(SaveState.Saved, _slot.State);
+
+            HoldFrame();
+            _slot.OnFocusChanged(true);
+            Save(level: 3);
+            Assert.AreEqual(1, _backend.Writes.Count);
+        }
+
+        [Test]
+        public void ReloadedInTheBackground_WaitsForTheOtherSubscribers()
+        {
+            int quests = 5;
+            _slot = NewSlot(data => data.Level = quests);
+            Open(storedLevel: 1);
+            _slot.OnLoaded += _ => _slot.RequestSave();
+            _slot.OnLoaded += data => quests = data.Level;
+            _slot.OnFocusChanged(false);
+
+            _slot.RequestSave();
+            HoldFrame();
+            _backend.Refuse(0);
+            CollectionAssert.AreEqual(new[] { 5 }, _backend.SentLevels);
+
+            EndFrame();
+            CollectionAssert.AreEqual(new[] { 5, 1 }, _backend.SentLevels);
+        }
+
+        [Test]
+        public void SlotCalledFromBeforeSave_DoesNotGoRoundInCircles()
+        {
+            int calls = 0;
+            _slot = NewSlot(_ =>
+            {
+                Assert.Less(++calls, 10);
+                _slot.RequestSave();
+            });
+            Open(storedLevel: 1);
+            _slot.OnFocusChanged(false);
+            _slot.RequestSave();
+            Assert.AreEqual(1, calls);
+
+            LogAssert.ignoreFailingMessages = true;
+            _slot = NewSlot(_ =>
+            {
+                Assert.Less(++calls, 10);
+                _slot.Close();
+            });
+            Open(storedLevel: 1);
+            HoldFrame();
+            _slot.RequestSave();
+            _slot.Close();
+            EndFrame();
+
+            Assert.AreEqual(2, calls);
+            Assert.AreEqual(SaveState.Closed, _slot.State);
         }
 
         // ---------------------------------------------------------
@@ -308,6 +450,72 @@ namespace MyUnityPackage.Requests.Tests
             Assert.AreEqual(SaveState.Saved, _slot.State);
         }
 
+        // The rules refuse every write, and the game saves again what it has just loaded: without a limit, it would
+        // write and read for ever.
+        [Test]
+        public void StoredVersionRefusedToo_WaitsForARetry()
+        {
+            _slot.OnLoaded += _ => _slot.RequestSave();
+            HoldFrame();
+            Open(storedLevel: 1);
+            EndFrame();
+
+            HoldFrame();
+            _backend.Refuse(0);
+            EndFrame();
+            Task<bool> sync = _slot.SyncAsync();
+            _backend.Refuse(1);
+
+            Assert.AreEqual(SaveState.Refused, _slot.State);
+            Assert.IsFalse(sync.Result);
+            Assert.AreEqual(2, _backend.Writes.Count);
+            Assert.AreEqual(2, _backend.LoadCount);
+
+            HoldFrame();
+            _ = _slot.SyncAsync();
+            Assert.AreEqual(3, _backend.LoadCount);
+            Assert.AreEqual(SaveState.Pending, _slot.State);
+        }
+
+        [Test]
+        public void CloseWhenRefused_StaysClosed()
+        {
+            Open(storedLevel: 1);
+            CallWhenRefused(() => _slot.Close());
+
+            Save(level: 2);
+            _backend.Refuse(0);
+
+            Assert.AreEqual(SaveState.Closed, _slot.State);
+            Assert.IsNull(_slot.Data);
+            Assert.AreEqual(1, _backend.LoadCount);
+        }
+
+        [Test]
+        public void OpenWhenRefused_LoadsTheNewDocumentOnce()
+        {
+            Open(storedLevel: 1);
+            CallWhenRefused(() => _slot.OpenAsync(_backend, "Users", "B"));
+
+            Save(level: 2);
+            _backend.Refuse(0);
+
+            Assert.AreEqual(SaveState.Saved, _slot.State);
+            Assert.AreEqual(2, _backend.LoadCount);
+        }
+
+        [Test]
+        public void SyncWhenRefused_LoadsTheStoredVersionOnce()
+        {
+            Open(storedLevel: 1);
+            CallWhenRefused(() => _slot.SyncAsync());
+
+            Save(level: 2);
+            _backend.Refuse(0);
+
+            Assert.AreEqual(2, _backend.LoadCount);
+        }
+
         [Test]
         public void SaveAfterARefusal_StartsFromTheStoredVersion()
         {
@@ -352,6 +560,40 @@ namespace MyUnityPackage.Requests.Tests
             _slot.Close();
         }
 
+        [Test]
+        public void ErrorInASubscriber_DoesNotStopTheOthers()
+        {
+            LogAssert.ignoreFailingMessages = true;
+            int shownLevel = 0;
+            _slot.OnLoaded += _ => throw new InvalidOperationException("broken UI");
+            _slot.OnLoaded += data => shownLevel = data.Level;
+
+            Open(storedLevel: 3);
+
+            Assert.AreEqual(3, shownLevel);
+        }
+
+        [Test]
+        public void SaveRequestedWhenSaved_IsNotHiddenFromTheNextSubscribers()
+        {
+            Open(storedLevel: 1);
+            bool isRequested = false;
+            SaveState lastShown = SaveState.Closed;
+            _slot.OnStateChanged += state =>
+            {
+                if (state != SaveState.Saved || isRequested) return;
+                isRequested = true;
+                Save(level: 3);
+            };
+            _slot.OnStateChanged += state => lastShown = state;
+
+            Save(level: 2);
+            _backend.Accept(0);
+
+            Assert.AreEqual(SaveState.Pending, _slot.State);
+            Assert.AreEqual(SaveState.Pending, lastShown);
+        }
+
         // ---------------------------------------------------------
         // RULE 3: nothing is left behind at the sign-out
         // ---------------------------------------------------------
@@ -392,6 +634,34 @@ namespace MyUnityPackage.Requests.Tests
 
             Open(storedLevel: 1);
             Assert.IsTrue(_slot.SyncAsync().Result);
+        }
+
+        [Test]
+        public void Sync_RefusedMeanwhile_TellsTheGame()
+        {
+            Open(storedLevel: 1);
+            Save(level: 2);
+
+            Task<bool> sync = _slot.SyncAsync();
+            _backend.Refuse(0);
+
+            Assert.IsFalse(sync.Result);
+            Assert.IsTrue(_slot.SyncAsync().Result);
+        }
+
+        [Test]
+        public void Close_RightAfterARequest_StillSaves()
+        {
+            Open(storedLevel: 1);
+            _backend.AnswersAtOnce = true;
+            HoldFrame();
+
+            Save(level: 2);
+            _slot.Close();
+            EndFrame();
+
+            CollectionAssert.AreEqual(new[] { 2 }, _backend.SentLevels);
+            Assert.AreEqual(SaveState.Closed, _slot.State);
         }
 
         [Test]
@@ -440,7 +710,8 @@ namespace MyUnityPackage.Requests.Tests
                 {
                     _delays.Add(new TaskCompletionSource<bool>());
                     return _delays[^1].Task;
-                }
+                },
+                NextFrame = () => _frame?.Task ?? Task.CompletedTask
             };
             slot.OnStateChanged += _states.Add;
             slot.OnLoaded += data => _shownLevels.Add(data.Level);
@@ -459,6 +730,21 @@ namespace MyUnityPackage.Requests.Tests
             _slot.RequestSave();
         }
 
+        private void HoldFrame() => _frame = new TaskCompletionSource<bool>();
+
+        private void EndFrame()
+        {
+            TaskCompletionSource<bool> frame = _frame;
+            _frame = null;
+            frame.SetResult(true);
+        }
+
+        private void CallWhenRefused(Action action)
+            => _slot.OnStateChanged += state =>
+            {
+                if (state == SaveState.Refused) action();
+            };
+
         private void ElapseDelays()
         {
             foreach (TaskCompletionSource<bool> delay in _delays.ToArray())
@@ -470,11 +756,13 @@ namespace MyUnityPackage.Requests.Tests
         {
             public readonly List<TaskCompletionSource<bool>> Writes = new();
             public readonly List<int> SentLevels = new();
+            public readonly List<string> SentIds = new();
 
             public int? Stored;
             public bool AnswersAtOnce;
             public Exception LoadError;
             public Task<Progress> NextLoad;
+            public int LoadCount;
 
             public bool IsInitialized => true;
             public Task InitializeAsync() => Task.CompletedTask;
@@ -494,6 +782,7 @@ namespace MyUnityPackage.Requests.Tests
 
             public async Task<T> LoadDataAsync<T>(string collection, string documentId) where T : class, IFirestoreData
             {
+                LoadCount++;
                 if (LoadError != null) throw LoadError;
 
                 if (NextLoad != null)
@@ -509,6 +798,7 @@ namespace MyUnityPackage.Requests.Tests
             public Task SaveDataAsync<T>(string collection, string documentId, T data) where T : class, IFirestoreData
             {
                 SentLevels.Add((data as Progress).Level);
+                SentIds.Add(documentId);
                 Writes.Add(new TaskCompletionSource<bool>());
                 if (AnswersAtOnce) Accept(Writes.Count - 1);
                 return Writes[^1].Task;

@@ -20,8 +20,8 @@ namespace MyUnityPackage.Requests
         /// </summary>
         Stalled,
         /// <summary>
-        /// The storage refused the save, and its own version is being read again. Lasts until this reading succeeds:
-        /// call <see cref="SaveSlot{T}.SyncAsync"/> to retry it.
+        /// The storage refused the save, and its own version is being read again. Lasts until this reading succeeds,
+        /// or until a retry if the storage also refuses its own version: call <see cref="SaveSlot{T}.SyncAsync"/>.
         /// </summary>
         Refused
     }
@@ -54,6 +54,7 @@ namespace MyUnityPackage.Requests
 
         // Replaced by the tests.
         internal Func<float, Task> Delay = seconds => Task.Delay(TimeSpan.FromSeconds(seconds));
+        internal Func<Task> NextFrame = async () => await Task.Yield();
 
         private readonly Action<T> _beforeSave;
         private readonly float _stallDelaySeconds;
@@ -68,6 +69,11 @@ namespace MyUnityPackage.Requests
         private bool _isDirty;
         private bool _isWriting;
         private bool _isReloading;
+        // A subscriber of OnLoaded asked to save the version that has just come back from the storage.
+        private bool _isSavingStoredVersion;
+        // beforeSave or a subscriber of OnLoaded is running: the data and the other systems do not match yet.
+        private bool _isTransferring;
+        private bool _isInBackground;
         private TaskCompletionSource<bool> _settled;
 
         /// <param name="beforeSave">
@@ -100,8 +106,11 @@ namespace MyUnityPackage.Requests
         /// </exception>
         public async Task<bool> OpenAsync(IUserDataBackend backend, string collection, string documentId, T ifEmpty = null)
         {
+            int session = _session + 1;
             Close();
-            int session = _session;
+            // A subscriber has already opened another document.
+            if (session != _session) return false;
+
             _backend = backend;
             _collection = collection;
             _documentId = documentId;
@@ -126,27 +135,52 @@ namespace MyUnityPackage.Requests
             Application.focusChanged += OnFocusChanged;
             bool startsFromGivenData = stored == null && ifEmpty != null;
             Show(startsFromGivenData ? ifEmpty : stored);
-            if (startsFromGivenData && session == _session) RequestSave();
+            if (session != _session) return false;
+
+            if (startsFromGivenData) RequestSave();
             return true;
         }
 
         /// <summary>
-        /// Forgets the data. A write already on its way is not stopped, but nobody will know its answer: call
+        /// Gives the last changes to the storage, then forgets the data. The game will not know the answer: call
         /// <see cref="SyncAsync"/> first.
         /// </summary>
         public void Close()
         {
-            if (State != SaveState.Closed && State != SaveState.Saved)
-                MUPLogger.Warning($"[SaveSlot] {_collection}/{_documentId} closed while its last save was {State}.");
+            if (_isWriting)
+            {
+                SendWithoutWaiting();
+                if (_lastWrite != null) _ = LogAnswerAsync(_lastWrite, $"{_collection}/{_documentId}");
+            }
 
+            // Before the event, whose subscribers may open the slot again.
+            TaskCompletionSource<bool> settled = _settled;
+            _settled = null;
             _session++;
             Application.focusChanged -= OnFocusChanged;
             Data = null;
             _isDirty = false;
             _isWriting = false;
             _isReloading = false;
+            _isSavingStoredVersion = false;
+            _isInBackground = false;
             SetState(SaveState.Closed);
-            Settle(false);
+            settled?.TrySetResult(false);
+        }
+
+        private static async Task LogAnswerAsync(Task write, string document)
+        {
+            if (!write.IsCompleted)
+                MUPLogger.Warning($"[SaveSlot] {document} closed before the answer to its last save.");
+
+            try
+            {
+                await write;
+            }
+            catch (Exception ex)
+            {
+                MUPLogger.Error($"[SaveSlot] The last save of {document} was refused, after the slot was closed: {ex.Message}");
+            }
         }
 
         // ---------------------------------------------------------
@@ -154,8 +188,8 @@ namespace MyUnityPackage.Requests
         // ---------------------------------------------------------
 
         /// <summary>
-        /// Call it after each change of <see cref="Data"/>. Only one write runs at a time: the changes made meanwhile
-        /// go together in the next one.
+        /// Call it after each change of <see cref="Data"/>, as often as needed: the changes of a frame go together, and
+        /// those made while a write is running go in the next one.
         /// </summary>
         public void RequestSave()
         {
@@ -168,7 +202,14 @@ namespace MyUnityPackage.Requests
             }
 
             _isDirty = true;
-            if (!_isWriting) _ = WriteAsync();
+            _isSavingStoredVersion = false;
+            if (!_isWriting)
+            {
+                _isWriting = true;
+                _ = WriteAsync();
+            }
+
+            if (_isInBackground) SendWithoutWaiting();
         }
 
         /// <summary>
@@ -176,10 +217,14 @@ namespace MyUnityPackage.Requests
         /// refusal. Call it before a sign-out: a write still waiting then only leaves if the same account signs in
         /// again on this device. It is also what a "Retry" button calls.
         /// </summary>
-        /// <returns>True if nothing can be lost any more. False: tell the player before going on.</returns>
+        /// <returns>
+        /// True if the storage has everything. False if it does not yet, or if it has just refused a save, whose changes
+        /// are gone: tell the player before going on.
+        /// </returns>
         public async Task<bool> SyncAsync()
         {
             int session = _session;
+            UserBackendException previousError = LastError;
             Task timeout = null;
 
             while (State is not (SaveState.Saved or SaveState.Closed))
@@ -193,16 +238,21 @@ namespace MyUnityPackage.Requests
                 if (session != _session || !settled.Result) return false;
             }
 
-            return session == _session;
+            return session == _session && LastError == previousError;
         }
 
         private async Task WriteAsync()
         {
             int session = _session;
-            _isWriting = true;
+            SetState(SaveState.Pending);
 
             try
             {
+                // Groups the changes of a frame. It also lets every subscriber of OnLoaded take its data back first:
+                // otherwise, a save requested by one of them would write the others as they were before.
+                await NextFrame();
+                if (session != _session) return;
+
                 Task write;
                 do
                 {
@@ -215,10 +265,7 @@ namespace MyUnityPackage.Requests
             }
             catch (Exception ex)
             {
-                if (session == _session)
-                    await RollBackAsync(ToException(ex));
-                else
-                    MUPLogger.Warning($"[SaveSlot] A save was refused after the slot was closed: {ex.Message}");
+                if (session == _session) RollBack(ToException(ex));
                 return;
             }
 
@@ -229,6 +276,7 @@ namespace MyUnityPackage.Requests
 
         private void Send()
         {
+            _isTransferring = true;
             try
             {
                 _beforeSave?.Invoke(Data);
@@ -241,12 +289,18 @@ namespace MyUnityPackage.Requests
             finally
             {
                 _isDirty = false;
+                _isTransferring = false;
             }
+        }
+
+        // When there may be no next frame, or no more slot to follow the write.
+        private void SendWithoutWaiting()
+        {
+            if (_isDirty && !_isTransferring) Send();
         }
 
         private async Task FollowAsync(Task write)
         {
-            // A local write is already finished: no need to announce that it is on its way.
             if (!write.IsCompleted)
             {
                 int session = _session;
@@ -258,27 +312,37 @@ namespace MyUnityPackage.Requests
             await write;
         }
 
-        // In the background, the app may be killed at any time: the changes that wait behind a running write are
-        // given to the storage at once.
+        // In the background, the app may be paused then killed at any time: the changes that wait are given to the
+        // storage at once, and those of OnApplicationPause too.
         internal void OnFocusChanged(bool hasFocus)
         {
-            if (!hasFocus && _isDirty) Send();
+            _isInBackground = !hasFocus;
+            if (_isInBackground) SendWithoutWaiting();
         }
 
         // ---------------------------------------------------------
         // REFUSAL
         // ---------------------------------------------------------
 
-        private Task RollBackAsync(UserBackendException error)
+        private void RollBack(UserBackendException error)
         {
             MUPLogger.Error($"[SaveSlot] {_collection}/{_documentId} refused ({error.Code}), back to the stored version: {error.Message}");
+
+            int session = _session;
+            // The storage refuses even its own version: reading it again would go round in circles.
+            bool isReloading = !_isSavingStoredVersion;
+
             LastError = error;
             _isDirty = false;
             _isWriting = false;
+            _isSavingStoredVersion = false;
             // Before the event: a subscriber that calls SyncAsync must not start a second reading.
-            _isReloading = true;
+            _isReloading = isReloading;
             SetState(SaveState.Refused);
-            return ReloadAsync();
+            if (session != _session) return;
+
+            if (isReloading) _ = ReloadAsync();
+            else if (!_isReloading) Settle(false);
         }
 
         private async Task ReloadAsync()
@@ -305,6 +369,7 @@ namespace MyUnityPackage.Requests
 
             _isReloading = false;
             Show(stored);
+            if (session == _session) _isSavingStoredVersion = _isDirty;
         }
 
         // ---------------------------------------------------------
@@ -313,11 +378,13 @@ namespace MyUnityPackage.Requests
 
         private void Show(T data)
         {
-            int session = _session;
-            Data = data ?? new T();
+            data ??= new T();
+            Data = data;
             // The state first: a subscriber of OnLoaded may request a save.
             SetState(SaveState.Saved);
-            if (session == _session) Announce(() => OnLoaded?.Invoke(Data));
+            _isTransferring = true;
+            Announce(OnLoaded, data, () => Data == data);
+            _isTransferring = false;
         }
 
         private void SetState(SaveState state)
@@ -326,8 +393,8 @@ namespace MyUnityPackage.Requests
 
             State = state;
             MUPLogger.Info($"[SaveSlot] {_collection}/{_documentId}: {state}.");
-            Announce(() => OnStateChanged?.Invoke(state));
-            if (state == SaveState.Saved) Settle(true);
+            Announce(OnStateChanged, state, () => State == state);
+            if (State == SaveState.Saved) Settle(true);
         }
 
         private void Settle(bool isSaved)
@@ -337,16 +404,24 @@ namespace MyUnityPackage.Requests
             settled?.TrySetResult(isSaved);
         }
 
-        // An exception in a subscriber must not pass for a refused save.
-        private static void Announce(Action raise)
+        // One by one: an exception in a subscriber must neither stop the others nor pass for a refused save. Once a
+        // subscriber has changed the value, the next ones only get the new one.
+        private static void Announce<TValue>(Action<TValue> subscribers, TValue value, Func<bool> isCurrent)
         {
-            try
+            if (subscribers == null) return;
+
+            foreach (Delegate subscriber in subscribers.GetInvocationList())
             {
-                raise();
-            }
-            catch (Exception ex)
-            {
-                MUPLogger.Exception(ex);
+                if (!isCurrent()) return;
+
+                try
+                {
+                    ((Action<TValue>)subscriber)(value);
+                }
+                catch (Exception ex)
+                {
+                    MUPLogger.Exception(ex);
+                }
             }
         }
 

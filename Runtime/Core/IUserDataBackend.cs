@@ -20,13 +20,15 @@ namespace MyUnityPackage.Requests
 
         /// <summary>
         /// Loads what the storage really holds, never an older copy: when it cannot be reached or read, the task
-        /// fails. <c>null</c> only means that the document does not exist.
+        /// fails. <c>null</c> only means that the document does not exist. The saves asked for before this call are
+        /// answered first.
         /// </summary>
         Task<T> LoadDataAsync<T>(string collection, string documentId) where T : class, IFirestoreData;
 
         /// <summary>
         /// Creates or updates a document. Every field of <paramref name="data"/> is replaced as a whole, so a key
-        /// removed from a dictionary is erased.
+        /// removed from a dictionary is erased. The saves are done in the order of the calls, and <paramref name="data"/>
+        /// is read before the method returns: the game may change it right after.
         /// </summary>
         /// <returns>
         /// Ends when the storage has answered, however long it takes: with a remote storage and no network, it can

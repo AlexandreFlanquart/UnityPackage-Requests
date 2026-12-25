@@ -37,6 +37,27 @@ namespace MyUnityPackage.Requests.Tests
             public string Title { get; set; }
         }
 
+        private abstract class ProgressBase : IFirestoreData
+        {
+            [FirestoreProperty("inherited")]
+            public int Inherited { get; set; }
+
+            [FirestoreProperty("inheritedPrivate")]
+            private int InheritedPrivate { get; set; }
+        }
+
+        [FirestoreData]
+        private sealed class DerivedProgress : ProgressBase
+        {
+            [FirestoreProperty]
+            public int Level { get; set; }
+
+            [FirestoreProperty("private")]
+            private int Private { get; set; }
+
+            public int NotSaved { get; set; }
+        }
+
         private static int _appCount;
 
         private FirebaseApp _app;
@@ -83,6 +104,20 @@ namespace MyUnityPackage.Requests.Tests
             Assert.AreEqual("kept", stored["addedByANewerVersion"]);
         }
 
+        // A field that the package does not name would never be written.
+        [Test]
+        public async Task SavedFields_AreThoseOfTheSdk()
+        {
+            await _backend.SaveDataAsync(Collection, _id, new DerivedProgress());
+            Dictionary<string, object> stored = (await Document.GetSnapshotAsync(Source.Server)).ToDictionary();
+
+            await Document.SetAsync(new DerivedProgress());
+            Dictionary<string, object> expected = (await Document.GetSnapshotAsync(Source.Server)).ToDictionary();
+
+            CollectionAssert.Contains(expected.Keys, "inherited");
+            CollectionAssert.AreEquivalent(expected.Keys, stored.Keys);
+        }
+
         [Test]
         public async Task NewDocument_IsCreated()
         {
@@ -112,7 +147,7 @@ namespace MyUnityPackage.Requests.Tests
             await OpenWithStoredLevelAsync(1);
 
             Save(RefusedLevel);
-            Assert.IsTrue(await _slot.SyncAsync());
+            Assert.IsFalse(await _slot.SyncAsync());
 
             CollectionAssert.AreEqual(new[] { SaveState.Pending, SaveState.Refused, SaveState.Saved }, _states);
             Assert.AreEqual(UserBackendError.PermissionDenied, _slot.LastError.Code);
@@ -128,10 +163,10 @@ namespace MyUnityPackage.Requests.Tests
 
             Save(RefusedLevel);
             Assert.IsFalse(await _slot.SyncAsync());
-            Assert.AreEqual(SaveState.Stalled, _slot.State);
+            await UntilAsync(SaveState.Stalled);
 
             await _db.EnableNetworkAsync();
-            await UntilSavedAsync();
+            await UntilAsync(SaveState.Saved);
 
             CollectionAssert.AreEqual(
                 new[] { SaveState.Pending, SaveState.Stalled, SaveState.Refused, SaveState.Saved }, _states);
@@ -149,7 +184,7 @@ namespace MyUnityPackage.Requests.Tests
             Assert.IsFalse(await _slot.SyncAsync());
 
             await _db.EnableNetworkAsync();
-            await UntilSavedAsync();
+            await UntilAsync(SaveState.Saved);
 
             Assert.AreEqual(3, await StoredLevelAsync());
         }
@@ -247,11 +282,11 @@ namespace MyUnityPackage.Requests.Tests
         private async Task<int> StoredLevelAsync()
             => (await Document.GetSnapshotAsync(Source.Server)).GetValue<int>("level");
 
-        private async Task UntilSavedAsync()
+        private async Task UntilAsync(SaveState state)
         {
-            for (int i = 0; i < 40 && _slot.State != SaveState.Saved; i++)
+            for (int i = 0; i < 40 && _slot.State != state; i++)
                 await Task.Delay(250);
-            Assert.AreEqual(SaveState.Saved, _slot.State);
+            Assert.AreEqual(state, _slot.State);
         }
 
         private static async Task<UserBackendError?> ErrorOfAsync(Task task)
