@@ -1,4 +1,4 @@
-## [Unreleased]
+## [1.0.3] - 2026-12-25
 
 ⚠️ Breaking:
 - The accounts and Firestore are only compiled with the `MUP_FIREBASE` scripting define. Migration, **before updating the package**: add `MUP_FIREBASE` in Project Settings > Player > Other Settings, on every platform of the game. Otherwise the game no longer compiles
