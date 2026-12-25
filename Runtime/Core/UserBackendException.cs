@@ -14,7 +14,7 @@ namespace MyUnityPackage.Requests
         NoInternet,
         /// <summary>No answer in time. The operation may still complete on the server.</summary>
         Timeout,
-        /// <summary>The player closed the Google account picker.</summary>
+        /// <summary>The player closed the Google or Apple window.</summary>
         Cancelled,
         /// <summary>Another account operation is running.</summary>
         Busy,
@@ -22,7 +22,11 @@ namespace MyUnityPackage.Requests
         NotInitialized,
         /// <summary>The operation needs a signed-in user.</summary>
         NotSignedIn,
-        /// <summary>Google Sign-In without a Web Client ID, or outside an Android / iOS device.</summary>
+        /// <summary>
+        /// Google outside an Android device or without a Web Client ID, or Apple outside an iOS device or without its
+        /// plugin. Hide the button when <see cref="AccountManager.IsGoogleSupported"/> or
+        /// <see cref="AccountManager.IsAppleSupported"/> is false.
+        /// </summary>
         NotSupported,
         InvalidEmail,
         EmailAlreadyInUse,
@@ -44,7 +48,12 @@ namespace MyUnityPackage.Requests
         /// <summary>The stored document cannot be converted to the requested class.</summary>
         InvalidData,
         /// <summary>Account deletion: the documents are erased but the account remains. Sign in again and retry.</summary>
-        DataDeletedOnly
+        DataDeletedOnly,
+        /// <summary>
+        /// A guest chose a Google or Apple account that already has its own save. The guest is still signed in: ask the
+        /// player, then call <see cref="AccountManager.SignInToExistingAccountAsync"/>.
+        /// </summary>
+        AccountAlreadyExists
     }
 
     /// <summary>

@@ -31,11 +31,20 @@ namespace MyUnityPackage.Requests
         public bool IsSignedIn => AuthService?.IsSignedIn ?? false;
         public string UserId => AuthService?.UserId;
         public string Email => AuthService?.Email;
-        /// <summary>Display name of the current user (set by Google Sign-In; <c>null</c> for email/password).</summary>
+        /// <summary>Display name of the current user, set by Google Sign-In only.</summary>
         public string DisplayName => AuthService?.DisplayName;
         public bool IsEmailVerified => AuthService?.IsEmailVerified ?? false;
         /// <summary>True when <see cref="DeleteAccountAsync"/> needs the password of the account.</summary>
         public bool HasPassword => AuthService?.HasPassword ?? false;
+        /// <summary>
+        /// True for a guest (<see cref="SignInAnonymouslyAsync"/>). Their account is lost with a sign-out or an
+        /// uninstall: offer them to sign up.
+        /// </summary>
+        public bool IsAnonymous => AuthService?.IsAnonymous ?? false;
+        /// <summary>False when <see cref="SignInGoogleAsync"/> cannot work on this device: hide its button.</summary>
+        public bool IsGoogleSupported => AuthService?.IsGoogleSupported ?? false;
+        /// <summary>False when <see cref="SignInAppleAsync"/> cannot work on this device: hide its button.</summary>
+        public bool IsAppleSupported => AuthService?.IsAppleSupported ?? false;
         public string WebClientId => webClientId;
 
         /// <summary>Raised once per sign-in, and after <see cref="OnInitialized"/> for a session restored at startup.</summary>
@@ -185,10 +194,31 @@ namespace MyUnityPackage.Requests
         // AUTH WRAPPERS
         // ---------------------------------------------------------
 
+        /// <summary>
+        /// Signs in as a guest, without any information about the player. Their account can be saved to and deleted like
+        /// the others. Signing up, or signing in with Google or Apple, then keeps the same <see cref="UserId"/>.
+        /// </summary>
+        public Task SignInAnonymouslyAsync()
+            => AuthService.SignInAnonymouslyAsync();
+
+        /// <summary>
+        /// After <see cref="UserBackendError.AccountAlreadyExists"/>, signs in to that account. <see cref="OnSignOut"/>
+        /// then <see cref="OnSignIn"/> are raised, and the progress of the guest stays behind: ask the player first.
+        /// </summary>
+        public Task SignInToExistingAccountAsync()
+            => AuthService.SignInToExistingAccountAsync();
+
+        /// <summary>
+        /// Signs in with an existing account. The progress of a guest stays behind: if <see cref="IsAnonymous"/>, warn
+        /// the player first.
+        /// </summary>
         public Task SignInEmailAsync(string email, string password)
             => AuthService.SignInEmailAsync(email, password);
 
-        /// <summary>Creates the account and signs it in.</summary>
+        /// <summary>
+        /// Creates the account and signs it in. A guest keeps the same <see cref="UserId"/>, so no event is raised and
+        /// their <see cref="SaveSlot{T}"/> stays open.
+        /// </summary>
         /// <returns>
         /// False when the verification email could not be sent: offer to send it again with
         /// <see cref="SendVerificationEmailAsync"/>.
@@ -198,7 +228,7 @@ namespace MyUnityPackage.Requests
 
         /// <summary>
         /// Confirms the identity of the signed-in user, with their password if <see cref="HasPassword"/>, else with
-        /// Google. <see cref="DeleteAccountAsync"/> already does it.
+        /// Google or Apple. A guest has nothing to confirm. <see cref="DeleteAccountAsync"/> already does it.
         /// </summary>
         public Task ReauthenticateAsync(string password = null)
             => AuthService.ReauthenticateAsync(password);
@@ -217,13 +247,27 @@ namespace MyUnityPackage.Requests
         /// has no answer yet only leaves if the same account signs in again on this device. Call
         /// <see cref="SaveSlot{T}.SyncAsync"/> first.
         /// </summary>
+        /// <remarks>
+        /// ⚠ A guest can never come back: their progress is lost. If <see cref="IsAnonymous"/>, warn the player first.
+        /// </remarks>
         public void SignOut() => AuthService.SignOut();
 
         // ---------------------------------------------------------
-        // GOOGLE AUTH WRAPPERS
+        // GOOGLE AND APPLE AUTH WRAPPERS
         // ---------------------------------------------------------
 
+        /// <summary>
+        /// Signs in with Google, and creates the account the first time. A guest keeps the same <see cref="UserId"/>, or
+        /// gets <see cref="UserBackendError.AccountAlreadyExists"/> and stays a guest: see
+        /// <see cref="SignInToExistingAccountAsync"/>.
+        /// </summary>
         public Task SignInGoogleAsync() => AuthService.SignInWithGoogleAsync();
+
+        /// <summary>
+        /// Signs in with Apple, and creates the account the first time. Same rule as <see cref="SignInGoogleAsync"/> for
+        /// a guest.
+        /// </summary>
+        public Task SignInAppleAsync() => AuthService.SignInWithAppleAsync();
 
         /// <summary>Signs out and revokes the access this app was given to the Google account.</summary>
         public void DisconnectGoogle() => AuthService.DisconnectGoogle();
@@ -291,10 +335,11 @@ namespace MyUnityPackage.Requests
 
         /// <summary>
         /// Deletes the account and its data for good: confirms the identity, erases the documents, revokes the
-        /// Google access, then deletes the Firebase Auth user. <see cref="OnSignOut"/> is raised at the end.
+        /// Google or Apple access, then deletes the Firebase Auth user. <see cref="OnSignOut"/> is raised at the end.
         /// </summary>
         /// <param name="password">
-        /// Password of the account. Needed if <see cref="HasPassword"/>, else the identity is confirmed with Google.
+        /// Password of the account. Needed if <see cref="HasPassword"/>, else the identity is confirmed with Google or
+        /// Apple, or not at all for a guest.
         /// </param>
         /// <param name="documentsToPurge">
         /// Documents to erase, in this order. Defaults to the user's own <c>Users/{uid}</c> document: if you pass

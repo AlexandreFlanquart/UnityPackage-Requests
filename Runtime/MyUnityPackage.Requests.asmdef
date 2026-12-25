@@ -6,7 +6,8 @@
         "GUID:b54b67bb94f21ea4aa2feee402050eb2",
         "GUID:8180e356022cba54686d96fb3a0401e9",
         "Firebase.Auth",
-        "Firebase.App"
+        "Firebase.App",
+        "AppleAuth"
     ],
     "includePlatforms": [],
     "excludePlatforms": [],
@@ -17,6 +18,12 @@
     "defineConstraints": [
         "MUP_FIREBASE"
     ],
-    "versionDefines": [],
+    "versionDefines": [
+        {
+            "name": "com.lupidan.apple-signin-unity",
+            "expression": "1.5.0",
+            "define": "MUP_APPLE_SIGN_IN"
+        }
+    ],
     "noEngineReferences": false
 }

@@ -49,6 +49,15 @@ namespace MyUnityPackage.Requests.Tests
             Assert.AreSame(ex, exception.InnerException);
         }
 
+        // The SDK throws it instead of a FirebaseException, from which it does not derive.
+        [Test]
+        public void AccountOfAnotherPlayer_IsAccountAlreadyExists()
+        {
+            var ex = new FirebaseAccountLinkException((int)AuthError.CredentialAlreadyInUse, "raw text", null);
+
+            Assert.AreEqual(UserBackendError.AccountAlreadyExists, FirebaseErrors.ToException(ex).Code);
+        }
+
         // The Google plugin cancels its task when the player closes the account picker.
         [Test]
         public void ClosedGooglePicker_IsCancelled()

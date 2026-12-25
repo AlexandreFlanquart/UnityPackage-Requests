@@ -51,7 +51,8 @@ namespace MyUnityPackage.Requests
             return ex switch
             {
                 UserBackendException known => known,
-                FirebaseException firebase => FromFirebase(firebase),
+                FirebaseException firebase => FromAuth((AuthError)firebase.ErrorCode, firebase),
+                FirebaseAccountLinkException link => FromAuth((AuthError)link.ErrorCode, link),
                 FirestoreException firestore => FromFirestore(firestore),
                 GoogleSignIn.SignInException google => FromGoogle(google),
                 OperationCanceledException => Create(UserBackendError.Cancelled, "The operation was cancelled.", ex),
@@ -70,10 +71,12 @@ namespace MyUnityPackage.Requests
         }
 
         // Games may compare these messages: keep the existing texts.
-        private static UserBackendException FromFirebase(FirebaseException ex)
+        private static UserBackendException FromAuth(AuthError error, Exception ex)
         {
-            switch ((AuthError)ex.ErrorCode)
+            switch (error)
             {
+                case AuthError.CredentialAlreadyInUse:
+                    return Create(UserBackendError.AccountAlreadyExists, "This account already exists.", ex);
                 case AuthError.EmailAlreadyInUse:
                 case AuthError.AccountExistsWithDifferentCredentials:
                     return Create(UserBackendError.EmailAlreadyInUse, "This email is already in use.", ex);

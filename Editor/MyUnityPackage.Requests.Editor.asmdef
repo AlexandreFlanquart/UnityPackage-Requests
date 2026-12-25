@@ -1,0 +1,28 @@
+{
+    "name": "MyUnityPackage.Requests.Editor",
+    "rootNamespace": "",
+    "references": [
+        "GUID:b54b67bb94f21ea4aa2feee402050eb2",
+        "AppleAuth.Editor"
+    ],
+    "includePlatforms": [
+        "Editor"
+    ],
+    "excludePlatforms": [],
+    "allowUnsafeCode": false,
+    "overrideReferences": false,
+    "precompiledReferences": [],
+    "autoReferenced": false,
+    "defineConstraints": [
+        "MUP_FIREBASE",
+        "MUP_APPLE_SIGN_IN"
+    ],
+    "versionDefines": [
+        {
+            "name": "com.lupidan.apple-signin-unity",
+            "expression": "1.5.0",
+            "define": "MUP_APPLE_SIGN_IN"
+        }
+    ],
+    "noEngineReferences": false
+}

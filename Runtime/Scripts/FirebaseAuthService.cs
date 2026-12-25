@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Firebase.Auth;
@@ -9,8 +10,8 @@ using UnityEngine;
 namespace MyUnityPackage.Requests
 {
     /// <summary>
-    /// Wraps Firebase Authentication (email/password + Google): one operation at a time, a timeout on each
-    /// network call, and failures thrown as <see cref="UserBackendException"/>.
+    /// Wraps Firebase Authentication (guest, email/password, Google, Apple): one operation at a time, a timeout on
+    /// each network call, and failures thrown as <see cref="UserBackendException"/>.
     /// </summary>
     public sealed class FirebaseAuthService : IDisposable
     {
@@ -31,30 +32,49 @@ namespace MyUnityPackage.Requests
         public bool IsEmailVerified => GetCurrentUser()?.IsEmailVerified ?? false;
         public string DisplayName => GetCurrentUser()?.DisplayName;
 
-        /// <summary>
-        /// True when the identity is confirmed with a password, false when it is with Google
-        /// (see <see cref="ReauthenticateAsync"/>).
-        /// </summary>
-        public bool HasPassword => HasProvider(PasswordProviderId);
+        /// <summary>True for a guest: an account that only exists on this device, until a sign-up or a sign-in.</summary>
+        public bool IsAnonymous => GetCurrentUser()?.IsAnonymous ?? false;
 
-        // The Google Sign-In plugin only has native code for these two platforms, and none in the Editor.
-        private static bool IsGoogleSupported =>
-            Application.platform is RuntimePlatform.Android or RuntimePlatform.IPhonePlayer;
+        /// <summary>True when <see cref="ReauthenticateAsync"/> needs the password of the account.</summary>
+        public bool HasPassword => RequiredIdentityCheck == IdentityCheck.Password;
 
-        private bool CanUseGoogle => IsGoogleSupported && !string.IsNullOrWhiteSpace(_webClientId);
+        /// <summary>True on an Android device, with a Web Client ID.</summary>
+        public bool IsGoogleSupported => IsGooglePlatform && !string.IsNullOrWhiteSpace(_webClientId);
+
+        /// <summary>True on an iOS device, with the <c>com.lupidan.apple-signin-unity</c> package installed.</summary>
+        public bool IsAppleSupported => _apple.IsSupported;
+
+        // The Google Sign-In plugin has no usable native code elsewhere.
+        private static bool IsGooglePlatform => Application.platform == RuntimePlatform.Android;
+
+        private IdentityCheck RequiredIdentityCheck => ChooseIdentityCheck(IsAnonymous, ProviderIds, IsAppleSupported);
 
         private readonly RetryableTask _initialization;
         private readonly AuthStateNotifier _authState;
+        private readonly AppleSignInClient _apple = new();
 
         private FirebaseAuth _auth;
         private bool _disposed;
         private bool _authBusy;
         private string _webClientId;
+        // The account that a guest has just chosen, and that already exists.
+        private Credential _existingAccount;
 
         public FirebaseAuthService()
         {
             _initialization = new RetryableTask(InitializeInternalAsync);
-            _authState = new AuthStateNotifier(signedIn => AuthStateChanged?.Invoke(signedIn));
+            _authState = new AuthStateNotifier(signedIn =>
+            {
+                _existingAccount = null;
+                AuthStateChanged?.Invoke(signedIn);
+            });
+        }
+
+        /// <summary>For the tests: uses another Firebase project than the one of the game.</summary>
+        internal FirebaseAuthService(FirebaseAuth auth) : this()
+        {
+            _auth = auth;
+            IsInitialized = true;
         }
 
         // ---------------------------------------------------------
@@ -116,11 +136,63 @@ namespace MyUnityPackage.Requests
         }
 
         // ---------------------------------------------------------
+        // GUEST
+        // ---------------------------------------------------------
+
+        /// <summary>Signs in as a guest. An account already signed in is signed out, unless it is a guest too.</summary>
+        public Task SignInAnonymouslyAsync()
+            => RunExclusiveAsync("Guest sign-in", async () =>
+            {
+                await _auth.SignInAnonymouslyAsync().WithTimeout(OperationTimeoutMs, "Guest sign-in");
+            });
+
+        /// <summary>
+        /// Signs a guest in to the account that <see cref="UserBackendError.AccountAlreadyExists"/> was about, without
+        /// opening the Google or Apple window again. The user id changes, and the data of the guest stays behind.
+        /// </summary>
+        public Task SignInToExistingAccountAsync()
+            => RunExclusiveAsync("Existing account sign-in", async () =>
+            {
+                if (_existingAccount == null)
+                    throw new UserBackendException(UserBackendError.Unknown,
+                        "No existing account: only call this after an AccountAlreadyExists error.");
+
+                await _auth.SignInWithCredentialAsync(_existingAccount)
+                    .WithTimeout(OperationTimeoutMs, "Existing account sign-in");
+            });
+
+        /// <summary>
+        /// Signs in with a Google or Apple account. For a guest, adds it to their account instead: they keep their user
+        /// id, so their data.
+        /// </summary>
+        internal async Task SignInOrLinkAsync(Credential credential, string operation)
+        {
+            if (!IsAnonymous)
+            {
+                await _auth.SignInWithCredentialAsync(credential).WithTimeout(OperationTimeoutMs, operation);
+                return;
+            }
+
+            try
+            {
+                await RequireUser().LinkWithCredentialAsync(credential).WithTimeout(OperationTimeoutMs, operation);
+            }
+            catch (FirebaseAccountLinkException ex)
+            {
+                // Apple refuses the same credential twice: Firebase then gives another one with the error.
+                Credential updated = ex.UserInfo?.UpdatedCredential;
+                _existingAccount = updated != null && updated.IsValid() ? updated : credential;
+                throw;
+            }
+        }
+
+        // ---------------------------------------------------------
         // EMAIL / PASSWORD
         // ---------------------------------------------------------
 
         /// <summary>
-        /// Creates an email/password account, signs it in and sends the verification email.
+        /// Creates an email/password account, signs it in and sends the verification email. A guest keeps their user id,
+        /// so their data.
         /// </summary>
         /// <returns>
         /// False when the account was created but the email could not be sent: offer to send it again with
@@ -133,8 +205,10 @@ namespace MyUnityPackage.Requests
             await RunExclusiveAsync("Sign-up", async () =>
             {
                 ValidateCredentials(email, password);
-                await _auth.CreateUserWithEmailAndPasswordAsync(email, password)
-                    .WithTimeout(OperationTimeoutMs, "Sign-up");
+                Task<AuthResult> signUp = IsAnonymous
+                    ? RequireUser().LinkWithCredentialAsync(EmailAuthProvider.GetCredential(email, password))
+                    : _auth.CreateUserWithEmailAndPasswordAsync(email, password);
+                await signUp.WithTimeout(OperationTimeoutMs, "Sign-up");
 
                 try
                 {
@@ -150,7 +224,9 @@ namespace MyUnityPackage.Requests
             return isEmailSent;
         }
 
-        /// <summary>Signs in with an existing email/password account.</summary>
+        /// <summary>
+        /// Signs in with an existing email/password account. The data of a guest stays behind: warn the player first.
+        /// </summary>
         public Task SignInEmailAsync(string email, string password)
             => RunExclusiveAsync("Email sign-in", async () =>
             {
@@ -177,24 +253,50 @@ namespace MyUnityPackage.Requests
             });
 
         // ---------------------------------------------------------
+        // APPLE
+        // ---------------------------------------------------------
+
+        /// <summary>
+        /// Opens the Apple window, then signs in to Firebase. A guest keeps their user id, or gets
+        /// <see cref="UserBackendError.AccountAlreadyExists"/>. Closing the window throws
+        /// <see cref="UserBackendError.Cancelled"/>.
+        /// </summary>
+        public Task SignInWithAppleAsync()
+            => RunExclusiveAsync("Apple sign-in", async () =>
+            {
+                EnsureAppleAvailable();
+                await SignInOrLinkAsync(await _apple.SignInAsync(), "Apple sign-in");
+            });
+
+        private async Task RevokeAppleAccessAsync()
+        {
+            if (!HasProvider(AppleSignInClient.ProviderId)) return;
+
+            try
+            {
+                await _apple.RevokeAsync().WithTimeout(OperationTimeoutMs, "Apple revocation");
+            }
+            catch (Exception ex)
+            {
+                // The deletion must go on. The player can still remove the app from the settings of their Apple account.
+                MUPLogger.Warning($"[FirebaseAuthService] Apple access not revoked: {ex.Message}");
+            }
+        }
+
+        // ---------------------------------------------------------
         // GOOGLE
         // ---------------------------------------------------------
 
         /// <summary>
-        /// Opens the Google account picker, then signs in to Firebase. Closing the picker throws
+        /// Opens the Google account picker, then signs in to Firebase. A guest keeps their user id, or gets
+        /// <see cref="UserBackendError.AccountAlreadyExists"/>. Closing the picker throws
         /// <see cref="UserBackendError.Cancelled"/>.
         /// </summary>
         public Task SignInWithGoogleAsync()
             => RunExclusiveAsync("Google sign-in", async () =>
             {
                 EnsureGoogleAvailable();
-
-                // The native client would silently reuse the last account: forget it so the picker always opens.
-                GetGoogleClient().SignOut();
-
-                Credential credential = await GetGoogleCredentialAsync();
-                await _auth.SignInWithCredentialAsync(credential)
-                    .WithTimeout(OperationTimeoutMs, "Google sign-in");
+                await SignInOrLinkAsync(await GetGoogleCredentialAsync(), "Google sign-in");
             });
 
         /// <summary>Signs out and revokes the access this app was given to the Google account.</summary>
@@ -224,13 +326,16 @@ namespace MyUnityPackage.Requests
         // No timeout: the native account picker waits for the player.
         private async Task<Credential> GetGoogleCredentialAsync()
         {
+            // The native client would silently reuse the last account, even a wrong one: forget it so the picker opens.
+            GetGoogleClient().SignOut();
+
             GoogleSignInUser googleUser = await GetGoogleClient().SignIn();
             return GoogleAuthProvider.GetCredential(googleUser.IdToken, null);
         }
 
         private void RevokeGoogleAccess()
         {
-            if (!CanUseGoogle || !HasProvider(GoogleProviderId)) return;
+            if (!IsGoogleSupported || !HasProvider(GoogleProviderId)) return;
 
             try
             {
@@ -244,7 +349,7 @@ namespace MyUnityPackage.Requests
 
         private void ForgetGoogleAccount()
         {
-            if (!CanUseGoogle) return;
+            if (!IsGoogleSupported) return;
 
             try
             {
@@ -263,7 +368,8 @@ namespace MyUnityPackage.Requests
 
         /// <summary>
         /// Confirms the identity of the signed-in user, needed before a sensitive operation such as deleting the
-        /// account. An account with a password uses <paramref name="password"/>, the others go through Google.
+        /// account. Opens the Apple window or the Google picker, or needs <paramref name="password"/> when
+        /// <see cref="HasPassword"/> is true. A guest has nothing to confirm.
         /// </summary>
         public Task ReauthenticateAsync(string password = null)
             => RunExclusiveAsync("Identity confirmation", async () =>
@@ -271,22 +377,45 @@ namespace MyUnityPackage.Requests
                 FirebaseUser user = RequireUser();
                 Credential credential;
 
-                if (HasPassword)
+                switch (RequiredIdentityCheck)
                 {
-                    if (string.IsNullOrEmpty(password))
-                        throw new UserBackendException(UserBackendError.PasswordRequired, "Password is required.");
+                    case IdentityCheck.None:
+                        return;
+                    case IdentityCheck.Password:
+                        if (string.IsNullOrEmpty(password))
+                            throw new UserBackendException(UserBackendError.PasswordRequired, "Password is required.");
 
-                    credential = EmailAuthProvider.GetCredential(user.Email, password);
-                }
-                else
-                {
-                    EnsureGoogleAvailable();
-                    credential = await GetGoogleCredentialAsync();
+                        credential = EmailAuthProvider.GetCredential(user.Email, password);
+                        break;
+                    case IdentityCheck.Apple:
+                        EnsureAppleAvailable();
+                        credential = await _apple.SignInAsync();
+                        break;
+                    default:
+                        EnsureGoogleAvailable();
+                        credential = await GetGoogleCredentialAsync();
+                        break;
                 }
 
                 await user.ReauthenticateAsync(credential)
                     .WithTimeout(OperationTimeoutMs, "Identity confirmation");
             });
+
+        internal enum IdentityCheck { None, Password, Google, Apple }
+
+        internal static IdentityCheck ChooseIdentityCheck(bool isAnonymous, ICollection<string> providerIds,
+            bool isAppleSupported)
+        {
+            if (isAnonymous) return IdentityCheck.None;
+
+            // Before the password: only a new sign-in with Apple gives the code that revokes its access.
+            bool hasApple = providerIds.Contains(AppleSignInClient.ProviderId);
+            if (hasApple && isAppleSupported) return IdentityCheck.Apple;
+
+            if (providerIds.Contains(PasswordProviderId)) return IdentityCheck.Password;
+
+            return hasApple && !providerIds.Contains(GoogleProviderId) ? IdentityCheck.Apple : IdentityCheck.Google;
+        }
 
         /// <summary>Reloads the current user from the server (refreshes the email-verified state, etc.).</summary>
         public async Task ReloadUserAsync()
@@ -315,7 +444,7 @@ namespace MyUnityPackage.Requests
 
         /// <summary>
         /// Signs the current user out and forgets their Google account, so that the next player of a shared
-        /// device does not get it.
+        /// device does not get it. ⚠ A guest can never come back: their account and its data are lost.
         /// </summary>
         public void SignOut()
         {
@@ -330,7 +459,8 @@ namespace MyUnityPackage.Requests
         public void SignOutGoogle() => SignOut();
 
         /// <summary>
-        /// Revokes the Google access and permanently deletes the current Firebase Auth user, but not their data.
+        /// Revokes the Google and Apple access, and permanently deletes the current Firebase Auth user, but not their
+        /// data.
         /// </summary>
         /// <remarks>
         /// Firebase needs a recent sign-in (<see cref="ReauthenticateAsync"/>). To delete the data as well, in the
@@ -341,6 +471,7 @@ namespace MyUnityPackage.Requests
             {
                 FirebaseUser user = RequireUser();
                 RevokeGoogleAccess();
+                await RevokeAppleAccessAsync();
                 await user.DeleteAsync().WithTimeout(OperationTimeoutMs, "Account deletion");
             });
 
@@ -384,8 +515,10 @@ namespace MyUnityPackage.Requests
             _authState.Update(_auth.CurrentUser?.UserId);
         }
 
-        private bool HasProvider(string providerId)
-            => GetCurrentUser()?.ProviderData.Any(provider => provider.ProviderId == providerId) ?? false;
+        private string[] ProviderIds
+            => GetCurrentUser()?.ProviderData.Select(provider => provider.ProviderId).ToArray() ?? Array.Empty<string>();
+
+        private bool HasProvider(string providerId) => ProviderIds.Contains(providerId);
 
         private FirebaseUser RequireUser()
             => GetCurrentUser() ?? throw new UserBackendException(UserBackendError.NotSignedIn, "No user signed in.");
@@ -402,9 +535,14 @@ namespace MyUnityPackage.Requests
                 throw new UserBackendException(UserBackendError.NotSupported,
                     "Google Sign-In is not configured: set the Web Client ID on AccountManager.");
 
-            if (!IsGoogleSupported)
+            if (!IsGooglePlatform)
                 throw new UserBackendException(UserBackendError.NotSupported,
-                    "Google Sign-In only works on an Android or iOS device.");
+                    "Google Sign-In only works on an Android device.");
+        }
+
+        private void EnsureAppleAvailable()
+        {
+            if (!IsAppleSupported) throw AppleSignInClient.NotSupported();
         }
 
         private static void ValidateCredentials(string email, string password)
