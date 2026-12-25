@@ -1,6 +1,6 @@
 # MYUNITYPACKAGE-USERBACKEND
-Data saving for Unity, on the device or in Firestore, and user accounts (email / password, Google) on top of
-Firebase Auth. A game without accounts does not need Firebase.
+Data saving for Unity, on the device or in Firestore, and user accounts (guest, email / password, Google on Android,
+Apple on iOS) on top of Firebase Auth. A game without accounts does not need Firebase.
 
 - 📖 [Guide](Documentation~/Guide.md) (French): setup, sign-in, saving, account deletion, errors, offline
 - 🧩 [Sample scene setup](Documentation~/SampleSceneSetup.md) (French)
@@ -17,6 +17,8 @@ Install these first, UPM does not do it for you:
   - the Firebase Unity SDK, **Auth** and **Firestore**, with the configuration files of your Firebase project
   - the **`MUP_FIREBASE`** scripting define, in **Project Settings > Player > Other Settings**, on every platform of
     the game. Without it, `AccountManager` does not exist
+  - for Sign in with Apple only: [apple-signin-unity](https://github.com/lupidan/apple-signin-unity) 1.5.0 or later, see
+    the [guide](Documentation~/Guide.md) (§6)
 
 ### 🔹 1. Open the Package Manager
 1. In Unity, go to the **top menu**.
@@ -32,7 +34,7 @@ Install these first, UPM does not do it for you:
 
 ### 🔹 3. Install a Specific Version (Optional)
 If you want to install a specific release, **append the tag** at the end of the URL: <br>
-https://github.com/AlexandreFlanquart/UnityPackage-Requests.git#v1.0.3
+https://github.com/AlexandreFlanquart/UnityPackage-Requests.git#v1.0.4
 
 This ensures you get the exact version you need.
 
@@ -83,6 +85,16 @@ catch (UserBackendException ex) when (ex.Code == UserBackendError.WrongCredentia
 }
 ```
 
+A player can start without an account, and keep the same `UserId`, so their progress, when they create one:
+
+```csharp
+await _account.SignInAnonymouslyAsync();
+// Later
+await _account.SignUpEmailAsync(email, password); // or SignInGoogleAsync(), SignInAppleAsync()
+```
+
+The [guide](Documentation~/Guide.md) (§5) covers the case where that account already exists.
+
 ## 💾 Quick start: saves
 
 Any class implementing `IFirestoreData` can be saved. A `SaveSlot<T>` holds it during the session:
@@ -112,7 +124,7 @@ The slot never lets the session differ from the storage without the game knowing
 - After a refusal, the version of the server comes back through `OnLoaded`.
 - `await _slot.SyncAsync()` before a sign-out returns false if something is still waiting, or was just refused.
 
-The [guide](Documentation~/Guide.md) (§7) covers the blocking screen, the sign-out and a guest who creates an account.
+The [guide](Documentation~/Guide.md) (§8) covers the blocking screen, the sign-out and a local save that becomes the one of an account.
 
 For other documents, such as a leaderboard, `AccountManager` has `SaveDataAsync`, `LoadDataAsync`,
 `GetCollectionAsync` and `DeleteDataAsync`. Prefer `FieldValue.Increment` or a transaction for counters written from

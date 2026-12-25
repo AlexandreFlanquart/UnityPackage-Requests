@@ -1,7 +1,7 @@
 # SampleScene — câbler les sections facultatives
 
-La scène est jouable telle quelle : démarrage, connexion, profil, déconnexion et suppression de compte
-sont câblés. Trois sections sont livrées **en scripts seulement**, à ajouter toi-même à l'écran de
+La scène est jouable telle quelle : démarrage, partie sans compte, connexion, profil, déconnexion et suppression
+de compte sont câblés. Trois sections sont livrées **en scripts seulement**, à ajouter toi-même à l'écran de
 profil : **check admin**, **classe de test** et **leaderboard**. Ce document explique comment.
 
 ---
@@ -15,6 +15,9 @@ Déjà en place dans la scène, sous `Managers` :
 
 À faire de ton côté :
 
+- **Activer les connexions** dans la console Firebase (*Authentication → Sign-in method*) : Email, **Anonyme** pour le
+  bouton « Sans compte », Google et Apple selon tes besoins. Les boutons Google et Apple ne s'affichent que sur un
+  appareil où ils marchent, donc jamais dans l'Éditeur.
 - **Déployer `Firebase~/firestore.rules`** (voir §5) — sans ça, leaderboard et TestData renvoient
   *permission-denied*.
 
@@ -112,7 +115,7 @@ Le leaderboard se rafraîchit automatiquement sur `OnSignIn` (et à l'ouverture 
 - `TestData/{uid}` : lecture/écriture **de son propre document** uniquement.
 
 ⚠ Suppression de compte : par défaut, seul `Users/{uid}` est effacé. Si tu câbles ces sections, passe aussi
-leurs documents à `DeleteAccountAsync` dans `UI_GameData` (voir le guide, §8).
+leurs documents à `DeleteAccountAsync` dans `UI_GameData` (voir le guide, §9).
 
 Déploie-les : **Console Firebase → Firestore → Rules → coller → Publish** (ou
 `firebase deploy --only firestore:rules`).

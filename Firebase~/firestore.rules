@@ -17,7 +17,8 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Each user owns exactly one document under Users, keyed by their UID.
+    // Each user owns exactly one document under Users, keyed by their UID. A guest is a user like the others. To keep
+    // guests out of a collection, add: && request.auth.token.firebase.sign_in_provider != 'anonymous'
     match /Users/{uid} {
       // A user may read and delete only their own document.
       allow read, delete: if request.auth != null && request.auth.uid == uid;

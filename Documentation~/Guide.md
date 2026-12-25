@@ -7,7 +7,8 @@
 
 ## 1. Ce que fait le package
 
-- **Authentification** : email/mot de passe, Google Sign-In, vérification d'email, reset de mot de passe.
+- **Authentification** : email/mot de passe, Google (Android), Apple (iPhone), vérification d'email, reset de mot de
+  passe. Un joueur peut commencer **sans compte** et garder sa partie le jour où il en crée un.
 - **Sauvegarde** : enregistrer / charger / supprimer **n'importe quelle classe** de données, dans un fichier,
   dans PlayerPrefs ou dans Firestore, avec le même code.
 - **Suivi** : le jeu sait toujours si ce que voit le joueur est vraiment enregistré (`SaveSlot<T>`).
@@ -30,10 +31,11 @@ Pour les comptes et Firestore, en plus :
 - Le define **`MUP_FIREBASE`** : *Project Settings > Player > Other Settings > Scripting Define Symbols*, sur
   **chaque plateforme** du jeu. Sans lui, `AccountManager` n'existe pas. Ne le mets pas sur une plateforme que
   Firebase ne gère pas, comme WebGL.
-- Pour Google Sign-In : un **Web Client ID** (console Google Cloud / Firebase).
+- Pour Google Sign-In, **sur Android seulement** : un **Web Client ID** (console Google Cloud / Firebase).
+- Pour Apple, **sur iPhone et iPad seulement** : le package *Sign in with Apple*, voir §6.
 
 Sans compte, mais avec l'*External Dependency Manager* (AdMob, par exemple) : il lit aussi les fichiers
-`*Dependencies.xml` de Google Sign-In fournis par le package, et ajoute ses bibliothèques Android et iOS au build.
+`*Dependencies.xml` de Google Sign-In fournis par le package, et ajoute ses bibliothèques Android au build.
 
 ---
 
@@ -47,7 +49,7 @@ Sans compte, mais avec l'*External Dependency Manager* (AdMob, par exemple) : il
 | `IFirestoreData` | Contrat que doit implémenter **toute classe sauvegardable**. | non |
 | `UserBackendException` / `UserBackendError` | L'erreur levée par toutes les opérations, avec son code. | non |
 | `AccountManager` (MonoBehaviour) | **Point d'entrée du compte.** À poser dans la scène. | oui |
-| `FirebaseAuthService` | Toute l'authentification Firebase et Google. | oui |
+| `FirebaseAuthService` | Toute l'authentification : Firebase, Google et Apple. | oui |
 | `FirestoreUserDataService` | Sauvegarde dans Firestore. | oui |
 | `FirebaseBootstrap` | Initialise Firebase une seule fois. | oui |
 
@@ -62,11 +64,11 @@ référence les deux.
 
 ## 4. Mise en place du compte
 
-Un jeu sans compte passe directement au §7.
+Un jeu sans compte passe directement au §8.
 
 1. Pose un GameObject avec le composant **`AccountManager`** dans ta scène.
 2. Renseigne le champ **Web Client Id** (seulement si le jeu utilise Google Sign-In).
-3. **Déploie les règles Firestore** (voir §9) — indispensable, la sécurité ne peut pas se faire côté client.
+3. **Déploie les règles Firestore** (voir §10) — indispensable, la sécurité ne peut pas se faire côté client.
 4. Abonne-toi dans un `Start`. L'initialisation démarre seule et prévient dans les deux cas :
 
 ```csharp
@@ -99,8 +101,12 @@ bool emailSent = await account.SignUpEmailAsync(email, password);
 // Connexion
 await account.SignInEmailAsync(email, password);
 
-// Google (Android et iOS seulement)
+// Google (Android) et Apple (iPhone) : crée le compte la première fois
 await account.SignInGoogleAsync();
+await account.SignInAppleAsync();
+
+// Sans compte : un invité, voir plus bas
+await account.SignInAnonymouslyAsync();
 
 // Vérification d'email
 await account.SendVerificationEmailAsync();
@@ -110,11 +116,20 @@ bool ok = account.IsEmailVerified;
 // Mot de passe oublié
 await account.SendPasswordResetEmailAsync(email);
 
-// Déconnexion (Firebase + compte Google oublié). Avec un SaveSlot, attends d'abord la sauvegarde : voir §7.
+// Déconnexion (Firebase + compte Google oublié). Avec un SaveSlot, attends d'abord la sauvegarde : voir §8.
 account.SignOut();
 ```
 
-État : `IsSignedIn`, `UserId`, `Email`, `DisplayName`, `IsEmailVerified`, `HasPassword`.
+État : `IsSignedIn`, `IsAnonymous`, `UserId`, `Email`, `DisplayName`, `IsEmailVerified`, `HasPassword`.
+
+`IsGoogleSupported` et `IsAppleSupported` disent si le bouton peut marcher sur cet appareil : masque-le sinon. Lis-les
+après `OnInitialized`. Hors de sa plateforme, la connexion échoue proprement avec `NotSupported`.
+
+| | Android | iPhone, iPad | Éditeur, PC |
+|---|---|---|---|
+| Email, invité | oui | oui | oui |
+| Google | oui | non | non |
+| Apple | non | oui, avec le package du §6 | non |
 
 Événements :
 
@@ -126,9 +141,78 @@ account.SignOut();
 `DisconnectGoogle()` déconnecte et **révoque** en plus l'accès de l'app au compte Google.
 `SignOut()` suffit dans le cas courant.
 
+### Jouer sans compte (invité)
+
+Active d'abord **Anonyme** dans la console Firebase → *Authentication* → *Sign-in method*. Sinon, la connexion échoue.
+
+L'invité a un vrai compte Firebase, sans email ni nom : il sauvegarde, charge et supprime comme les autres. Le jour où
+il s'inscrit, ou choisit Google ou Apple, **le même compte** reçoit cette connexion :
+
+    invité (UserId A) --SignUpEmailAsync / SignInGoogleAsync / SignInAppleAsync--> compte complet (UserId A)
+
+Le `UserId` ne change pas, donc aucun événement n'est levé, le `SaveSlot` reste ouvert et rien n'est à recopier.
+Rafraîchis seulement ton écran après l'appel. Deux cas demandent l'avis du joueur, car sa partie d'invité reste
+derrière lui :
+
+```csharp
+try
+{
+    await account.SignInAppleAsync();
+}
+catch (UserBackendException ex) when (ex.Code == UserBackendError.AccountAlreadyExists)
+{
+    // Ce compte Apple a déjà une partie. Le joueur est toujours invité, rien n'est perdu.
+    if (await AskToLeaveGuestProgress())
+        await account.SignInToExistingAccountAsync();   // sans rouvrir la fenêtre ; OnSignOut puis OnSignIn
+}
+
+// SignInEmailAsync mène toujours à un autre compte.
+if (!account.IsAnonymous || await AskToLeaveGuestProgress())
+    await account.SignInEmailAsync(email, password);
+```
+
+- **Se déconnecter, ou désinstaller l'app, perd la partie de l'invité pour toujours.** Préviens-le avant `SignOut()`.
+- `EmailAlreadyInUse` avec Google ou Apple : l'email a déjà un compte avec une autre connexion. Le joueur reste
+  invité ; propose-lui de se connecter comme il l'avait fait à l'inscription.
+- Un compte d'invité abandonné reste dans Firebase, avec son document. Le nettoyage automatique proposé par la
+  console (*Identity Platform*) supprime les comptes anonymes de **plus de 30 jours**, même ceux qui jouent encore :
+  ne l'active pas si un invité peut jouer longtemps.
+- Dans les règles Firestore, un invité est un utilisateur connecté comme les autres. Pour lui fermer une collection :
+  `request.auth.token.firebase.sign_in_provider != 'anonymous'`. Après l'inscription, ce champ peut ne
+  changer qu'au prochain renouvellement du jeton, une heure au plus.
+
+**Invité ou sauvegarde locale ?** Une partie locale (§8.e) n'a besoin ni de réseau ni de Firebase, et ne crée aucun
+compte. L'invité convient si le jeu a besoin d'un `UserId` dès le début : classement, sauvegarde en ligne, échanges.
+
 ---
 
-## 6. Gérer les erreurs
+## 6. Connexion Apple
+
+**Quand elle est obligatoire** : une app iPhone qui propose Google doit aussi offrir une connexion qui se limite au nom
+et à l'email, laisse masquer l'email et ne piste pas le joueur (App Store, règle 4.8). Apple la remplit. Une app qui
+n'a que son propre compte email n'y est pas tenue.
+
+1. Installe *Sign in with Apple* (gratuit, licence MIT) : Package Manager → *Add package from git URL* →
+   `https://github.com/lupidan/apple-signin-unity.git?path=Source#1.5.0`. Le define `MUP_APPLE_SIGN_IN` se pose seul.
+2. Compte développeur Apple → *Identifiers* → l'App ID du jeu → coche **Sign In with Apple**, puis régénère le profil
+   de signature.
+3. Console Firebase → *Authentication* → *Sign-in method* → active **Apple**.
+4. Pour que la suppression de compte révoque aussi l'accès Apple, renseigne au même endroit le **Services ID**, le
+   **Team ID**, l'identifiant de la clé et la **clé privée** (à créer dans le compte développeur, avec *Sign in with
+   Apple*). Sans eux, le compte est quand même supprimé, avec un avertissement dans les logs.
+5. Affiche le bouton si `account.IsAppleSupported`, et appelle `SignInAppleAsync()`.
+
+La permission est ajoutée au projet Xcode pendant le build : rien à cocher dans Xcode.
+
+- Le package ne demande que l'email. Le joueur peut le masquer : `Email` est alors une adresse
+  `@privaterelay.appleid.com`. Pour lui écrire, déclare ton adresse d'envoi dans le compte développeur Apple.
+- Le bouton doit suivre le modèle d'Apple (logo, texte, taille au moins égale aux autres) : voir les
+  [Human Interface Guidelines](https://developer.apple.com/design/human-interface-guidelines/sign-in-with-apple).
+  Celui du sample ne le suit pas.
+
+---
+
+## 7. Gérer les erreurs
 
 Toutes les opérations sont **async** et lèvent une `UserBackendException` en cas d'échec. Lis `Code`
 pour choisir le texte affiché ; `Message` est en anglais et destiné aux logs.
@@ -156,11 +240,14 @@ catch (UserBackendException ex)
 - `WrongCredentials` couvre l'email inconnu **et** le mauvais mot de passe : les projets Firebase récents
   ne disent pas lequel des deux est faux.
 - `Busy` : une autre opération de compte est déjà en cours (double clic).
+- `AccountAlreadyExists` : seulement pour un invité, voir §5.
+- `Timeout` pendant une connexion ou une inscription : elle peut encore aboutir juste après. Relis `IsSignedIn`,
+  `IsAnonymous` et `Email` avant de proposer autre chose, car un invité a pu devenir un compte entre-temps.
 - La liste complète et commentée est dans `UserBackendException.cs`.
 
 ---
 
-## 7. Sauvegarder tes données
+## 8. Sauvegarder tes données
 
     Jeu --OpenAsync / RequestSave / SyncAsync--> SaveSlot<T> --> LocalUserDataBackend
                                                              ou  FirestoreUserDataService
@@ -270,7 +357,10 @@ _account.SignOut();
 
 Appelle aussi `_slot.Close()` dans ton `OnSignOut` : la session peut se terminer sans que le joueur l'ait demandé.
 
-### e. Un invité crée un compte
+### e. Une partie locale devient celle d'un compte
+
+Pour un jeu qui sauvegarde sur l'appareil avant le compte. Un invité Firebase (§5) n'en a pas besoin : son document
+est déjà celui du compte.
 
 ```csharp
 private async void OnSignIn()
@@ -282,7 +372,7 @@ private async void OnSignIn()
         if (!await _slot.OpenAsync(_account.DataBackend, AccountManager.UsersCollection, _account.UserId, ifEmpty: guest))
             return;                         // déconnecté entre-temps
 
-        // Compte vide : la partie de l'invité est devenue celle du compte. Efface la copie locale, sinon le prochain
+        // Compte vide : la partie locale est devenue celle du compte. Efface la copie locale, sinon le prochain
         // compte créé sur cet appareil la recevrait aussi. Pas avant la réponse : le serveur peut la refuser.
         if (guest != null && _slot.Data == guest && await _slot.SyncAsync())
             await _local.DeleteDataAsync("Saves", "player");
@@ -335,16 +425,22 @@ await account.DeleteDataAsync("Leaderboards", id);
 
 ---
 
-## 8. Supprimer le compte
+## 9. Supprimer le compte
+
+L'App Store et Google Play l'exigent dans l'app dès qu'elle crée des comptes. Pour l'App Store, un compte d'invité
+compte aussi : affiche le bouton dans tous les cas.
 
 ```csharp
-// Demande le mot de passe seulement si account.HasPassword ; sinon l'identité est confirmée par Google.
+// Demande le mot de passe seulement si account.HasPassword. Sinon l'identité est confirmée par Google ou Apple,
+// et un invité n'a rien à confirmer.
 await account.DeleteAccountAsync(password);
 ```
 
 L'ordre est imposé par Firebase, et chaque étape doit réussir pour passer à la suivante :
 
-    identité confirmée → documents effacés → accès Google révoqué → compte supprimé → OnSignOut
+    identité confirmée → documents effacés → accès Google ou Apple révoqué → compte supprimé → OnSignOut
+
+Seule exception : une révocation qui échoue est notée dans les logs et n'empêche pas la suppression.
 
 - **Identité refusée ou annulée** (`PasswordRequired`, `WrongCredentials`, `Cancelled`, `NoInternet`) :
   rien n'est effacé.
@@ -367,7 +463,7 @@ await account.DeleteAccountAsync(password, new[]
 
 ---
 
-## 9. Sécurité (obligatoire)
+## 10. Sécurité (obligatoire)
 
 Le client ne peut PAS garantir la sécurité : n'importe qui avec un token peut appeler Firestore
 directement. Les règles font foi. Un fichier de référence est fourni :
@@ -381,7 +477,7 @@ la lecture de toute la collection `Users` est refusée, la validation des champs
 
 ---
 
-## 10. Comportement hors-ligne (important)
+## 11. Comportement hors-ligne (important)
 
 Firestore garde une **persistance locale** activée par défaut :
 
@@ -398,7 +494,7 @@ Firestore garde une **persistance locale** activée par défaut :
 
 ---
 
-## 11. Ajouter un autre stockage
+## 12. Ajouter un autre stockage
 
 Implémente `IUserDataBackend` (cinq membres) et passe-le à `OpenAsync`. Règles à respecter :
 
@@ -409,11 +505,11 @@ Implémente `IUserDataBackend` (cinq membres) et passe-le à `OpenAsync`. Règle
 
 ---
 
-## 12. Sample
+## 13. Sample
 
 Le sample **"UserBackend Examples"** (Package Manager → onglet Samples) montre un flux complet :
-démarrage avec erreur et nouvel essai, connexion / inscription / vérification d'email / Google, édition
-et sauvegarde du profil, suppression de compte avec confirmation. Les sections facultatives (admin,
+démarrage avec erreur et nouvel essai, partie sans compte, connexion / inscription / vérification d'email / Google /
+Apple, édition et sauvegarde du profil, suppression de compte avec confirmation. Les sections facultatives (admin,
 classe de test, classement) sont à câbler avec [`SampleSceneSetup.md`](SampleSceneSetup.md).
 
 Il a besoin de Firebase, de `MUP_FIREBASE`, et d'un projet Firebase où la base Firestore a été **créée** : sans
