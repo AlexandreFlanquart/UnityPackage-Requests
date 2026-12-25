@@ -22,6 +22,9 @@ namespace MyUnityPackage.Requests.Samples
         [SerializeField] private Button forgotPasswordButton;
         [SerializeField] private Button goToSignUpButton;
         [SerializeField] private Button googleSignInButton;
+        [SerializeField] private Button appleSignInButton;
+        [Tooltip("Plays as a guest, or goes back to the game if the player already is one.")]
+        [SerializeField] private Button guestSignInButton;
         [SerializeField] private TextMeshProUGUI feedbackSignInText;
 
         [Header("Sign-up panel")]
@@ -31,6 +34,9 @@ namespace MyUnityPackage.Requests.Samples
         [SerializeField] private Button signUpButton;
         [SerializeField] private Button backToLoginFromSignUpButton;
         [SerializeField] private Button googleSignUpButton;
+        [SerializeField] private Button appleSignUpButton;
+        [Tooltip("Plays as a guest, or goes back to the game if the player already is one.")]
+        [SerializeField] private Button guestSignUpButton;
         [SerializeField] private TextMeshProUGUI feedbackSignUpText;
 
         [Header("Verify email panel")]
@@ -44,11 +50,19 @@ namespace MyUnityPackage.Requests.Samples
         [SerializeField] private Button backToLoginButton;
         [SerializeField] private TextMeshProUGUI feedbackForgotPasswordText;
 
+        [Header("Leave guest panel")]
+        [Tooltip("Asks a guest before they move to an existing account, which does not get their progress.")]
+        [SerializeField] private GameObject leaveGuestPanel;
+        [SerializeField] private Button confirmLeaveGuestButton;
+        [SerializeField] private Button cancelLeaveGuestButton;
+        [SerializeField] private TextMeshProUGUI feedbackLeaveGuestText;
+
         private AccountManager _account;
         private FirebaseGameManager _gameManager;
         private User _user;
+        private Func<Task> _signInAfterGuest;
 
-        private enum UIPanel { SignIn, SignUp, ForgotPassword, VerifyEmail }
+        private enum UIPanel { SignIn, SignUp, ForgotPassword, VerifyEmail, LeaveGuest }
 
         protected override void Start()
         {
@@ -61,8 +75,12 @@ namespace MyUnityPackage.Requests.Samples
             signInButton.onClick.AddListener(() => _ = OnClickSignInAsync());
             goToSignUpButton.onClick.AddListener(() => ShowPanel(UIPanel.SignUp));
             forgotPasswordButton.onClick.AddListener(() => ShowPanel(UIPanel.ForgotPassword));
-            googleSignInButton.onClick.AddListener(() => _ = OnClickGoogleSignInAsync());
-            googleSignUpButton.onClick.AddListener(() => _ = OnClickGoogleSignInAsync());
+            googleSignInButton.onClick.AddListener(() => _ = SignInWithProviderAsync(_account.SignInGoogleAsync, feedbackSignInText));
+            googleSignUpButton.onClick.AddListener(() => _ = SignInWithProviderAsync(_account.SignInGoogleAsync, feedbackSignUpText));
+            appleSignInButton.onClick.AddListener(() => _ = SignInWithProviderAsync(_account.SignInAppleAsync, feedbackSignInText));
+            appleSignUpButton.onClick.AddListener(() => _ = SignInWithProviderAsync(_account.SignInAppleAsync, feedbackSignUpText));
+            guestSignInButton.onClick.AddListener(() => _ = OnClickGuestAsync(feedbackSignInText));
+            guestSignUpButton.onClick.AddListener(() => _ = OnClickGuestAsync(feedbackSignUpText));
             signUpButton.onClick.AddListener(() => _ = OnClickSignUpAsync());
             backToLoginFromSignUpButton.onClick.AddListener(() => ShowPanel(UIPanel.SignIn));
 
@@ -71,6 +89,9 @@ namespace MyUnityPackage.Requests.Samples
 
             sendResetEmailButton.onClick.AddListener(() => _ = OnClickSendResetEmailAsync());
             backToLoginButton.onClick.AddListener(() => ShowPanel(UIPanel.SignIn));
+
+            confirmLeaveGuestButton.onClick.AddListener(() => _ = OnClickLeaveGuestAsync());
+            cancelLeaveGuestButton.onClick.AddListener(() => ShowPanel(UIPanel.SignIn));
         }
 
         public override void Show()
@@ -78,6 +99,22 @@ namespace MyUnityPackage.Requests.Samples
             base.Show();
             ShowPanel(UIPanel.SignIn);
             HideAllFeedbacks();
+        }
+
+        /// <summary>For a guest who wants an account: they keep their progress.</summary>
+        public void ShowSignUp()
+        {
+            Show();
+            ShowPanel(UIPanel.SignUp);
+        }
+
+        /// <summary>Call it once Firebase has started: before, no provider is ready.</summary>
+        public void RefreshProviderButtons()
+        {
+            googleSignInButton.gameObject.SetActive(_account.IsGoogleSupported);
+            googleSignUpButton.gameObject.SetActive(_account.IsGoogleSupported);
+            appleSignInButton.gameObject.SetActive(_account.IsAppleSupported);
+            appleSignUpButton.gameObject.SetActive(_account.IsAppleSupported);
         }
 
         // ---------------------------------------------------------
@@ -91,6 +128,7 @@ namespace MyUnityPackage.Requests.Samples
             signUpPanel.SetActive(panel == UIPanel.SignUp);
             forgotPasswordPanel.SetActive(panel == UIPanel.ForgotPassword);
             verifyEmailPanel.SetActive(panel == UIPanel.VerifyEmail);
+            leaveGuestPanel.SetActive(panel == UIPanel.LeaveGuest);
         }
 
         // ---------------------------------------------------------
@@ -104,6 +142,7 @@ namespace MyUnityPackage.Requests.Samples
             feedbackSignUpText?.gameObject.SetActive(false);
             feedbackForgotPasswordText?.gameObject.SetActive(false);
             feedbackVerifyText?.gameObject.SetActive(false);
+            feedbackLeaveGuestText?.gameObject.SetActive(false);
         }
 
         // ---------------------------------------------------------
@@ -158,11 +197,11 @@ namespace MyUnityPackage.Requests.Samples
             return true;
         }
 
-        /// ---------------------------------------------------------
-        /// GOOGLE SIGN-IN
-        /// ----------------------------------------------------------
-        
-        private async Task OnClickGoogleSignInAsync()
+        // ---------------------------------------------------------
+        // GOOGLE AND APPLE
+        // ---------------------------------------------------------
+
+        private async Task SignInWithProviderAsync(Func<Task> signIn, TMP_Text feedback)
         {
             await RunWithUiLockAsync(async () =>
             {
@@ -170,16 +209,69 @@ namespace MyUnityPackage.Requests.Samples
 
                 try
                 {
-                    await _account.SignInGoogleAsync();
+                    await signIn();
                     await CheckEmailVerifiedAsync();
                 }
                 catch (UserBackendException ex) when (ex.Code == UserBackendError.Cancelled)
                 {
                     // The player closed the account picker: nothing to report.
                 }
+                catch (UserBackendException ex) when (ex.Code == UserBackendError.AccountAlreadyExists)
+                {
+                    // Only a guest gets here, and they still are one: nothing is lost until they confirm.
+                    AskToLeaveGuest(_account.SignInToExistingAccountAsync);
+                }
                 catch (Exception ex)
                 {
-                    ShowFeedback(feedbackSignInText, ex.Message);
+                    ShowFeedback(feedback, ex.Message);
+                }
+            });
+        }
+
+        // ---------------------------------------------------------
+        // GUEST
+        // ---------------------------------------------------------
+
+        private async Task OnClickGuestAsync(TMP_Text feedback)
+        {
+            await RunWithUiLockAsync(async () =>
+            {
+                HideAllFeedbacks();
+
+                try
+                {
+                    // Already a guest: Firebase keeps the same account.
+                    await _account.SignInAnonymouslyAsync();
+                    await _gameManager.ShowGameDataAsync();
+                }
+                catch (Exception ex)
+                {
+                    ShowFeedback(feedback, ex.Message);
+                }
+            });
+        }
+
+        private void AskToLeaveGuest(Func<Task> signIn)
+        {
+            _signInAfterGuest = signIn;
+            ShowPanel(UIPanel.LeaveGuest);
+        }
+
+        private async Task OnClickLeaveGuestAsync()
+        {
+            await RunWithUiLockAsync(async () =>
+            {
+                HideAllFeedbacks();
+
+                try
+                {
+                    await _signInAfterGuest();
+                    await CheckEmailVerifiedAsync();
+                }
+                catch (Exception ex)
+                {
+                    // Once the guest is left, the sign-in panel is back: only the loading of the account failed.
+                    ShowFeedback(_account.IsAnonymous ? feedbackLeaveGuestText : feedbackSignInText, ex.Message);
                 }
             });
         }
@@ -201,6 +293,12 @@ namespace MyUnityPackage.Requests.Samples
                     !ValidatePassword(password, out error))
                 {
                     ShowFeedback(feedbackSignInText, error);
+                    return;
+                }
+
+                if (_account.IsAnonymous)
+                {
+                    AskToLeaveGuest(() => _account.SignInEmailAsync(email, password));
                     return;
                 }
 
@@ -238,6 +336,7 @@ namespace MyUnityPackage.Requests.Samples
                     return;
                 }
 
+                bool wasGuest = _account.IsAnonymous;
                 bool isEmailSent;
                 try
                 {
@@ -255,7 +354,9 @@ namespace MyUnityPackage.Requests.Samples
 
                 try
                 {
-                    await _account.SaveUserDataAsync(_user.userData);
+                    // A guest keeps their profile, which their save slot still follows.
+                    if (!wasGuest) await _account.SaveUserDataAsync(_user.userData);
+
                     if (isEmailSent)
                         ShowFeedback(feedbackVerifyText, "Compte créé ! Vérifiez votre email.", false);
                     else

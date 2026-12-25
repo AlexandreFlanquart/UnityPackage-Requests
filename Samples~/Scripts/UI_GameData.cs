@@ -15,10 +15,13 @@ namespace MyUnityPackage.Requests.Samples
         [SerializeField] private Button loadProfileButton;
         [SerializeField] private Button saveProfileButton;
         [SerializeField] private Button deleteAccountButton;
+        [Tooltip("Only shown to a guest, who keeps their progress by creating an account.")]
+        [SerializeField] private Button createAccountButton;
 
         [Header("Delete confirmation")]
         [SerializeField] private GameObject deleteConfirmPanel;
-        [Tooltip("Only shown for an account with a password. The others confirm their identity with Google.")]
+        [Tooltip("Only shown for an account with a password. The others confirm their identity with Google or Apple, " +
+                 "and a guest has nothing to confirm.")]
         [SerializeField] private TMP_InputField deletePasswordInputField;
         [SerializeField] private TextMeshProUGUI deleteFeedbackText;
         [SerializeField] private Button confirmDeleteButton;
@@ -62,6 +65,7 @@ namespace MyUnityPackage.Requests.Samples
             if (loadProfileButton) loadProfileButton.onClick.AddListener(() => _ = OnClickLoadAsync());
             if (saveProfileButton) saveProfileButton.onClick.AddListener(OnClickSave);
             if (deleteAccountButton) deleteAccountButton.onClick.AddListener(OnClickDeleteRequested);
+            if (createAccountButton) createAccountButton.onClick.AddListener(_gameManager.ShowSignUp);
             if (confirmDeleteButton) confirmDeleteButton.onClick.AddListener(() => _ = OnClickDeleteConfirmedAsync());
             if (cancelDeleteButton) cancelDeleteButton.onClick.AddListener(HideDeleteConfirm);
 
@@ -92,7 +96,8 @@ namespace MyUnityPackage.Requests.Samples
 
             // Display account info
             if (userIdText) userIdText.text = _account.UserId ?? "N/A";
-            if (emailText) emailText.text = _account.Email ?? "N/A";
+            if (emailText) emailText.text = _account.IsAnonymous ? "Invité" : _account.Email ?? "N/A";
+            if (createAccountButton) createAccountButton.gameObject.SetActive(_account.IsAnonymous);
 
             // Display editable fields
             if (ageInputField) ageInputField.text = userData.Age.ToString();
@@ -162,6 +167,13 @@ namespace MyUnityPackage.Requests.Samples
         {
             await RunWithUiLockAsync(async () =>
             {
+                if (!_canLeaveUnsaved && _account.IsAnonymous)
+                {
+                    _canLeaveUnsaved = true;
+                    ShowFeedback(feedbackText, "Ta progression d'invité sera perdue. Appuie encore pour te déconnecter.");
+                    return;
+                }
+
                 // Signed out, a save still waiting would only leave the day this account comes back on this device.
                 if (!_canLeaveUnsaved && !await _gameManager.Slot.SyncAsync())
                 {

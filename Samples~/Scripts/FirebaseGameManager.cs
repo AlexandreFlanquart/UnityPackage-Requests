@@ -57,8 +57,9 @@ namespace MyUnityPackage.Requests.Samples
 
             // A slow startup can succeed after it was announced as failed.
             startupErrorPanel.SetActive(false);
+            _uiConnexion.RefreshProviderButtons();
 
-            if (_account.IsSignedIn && _account.IsEmailVerified)
+            if (_account.IsSignedIn && (_account.IsAnonymous || _account.IsEmailVerified))
             {
                 MUPLogger.Info("[FirebaseGameManager] User already signed in. Loading game data...");
                 try
@@ -117,6 +118,13 @@ namespace MyUnityPackage.Requests.Samples
 
             _uiConnexion.Hide();
             _uiGameData.Show();
+        }
+
+        /// <summary>For a guest, who can come back to the game from there without creating the account.</summary>
+        public void ShowSignUp()
+        {
+            _uiGameData.Hide();
+            _uiConnexion.ShowSignUp();
         }
 
         /// <summary>
