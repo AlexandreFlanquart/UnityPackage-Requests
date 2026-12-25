@@ -1,3 +1,24 @@
+## [1.0.4] - 2026-12-25
+
+Nothing to migrate from 1.0.3. From an older version, read the breaking changes of 1.0.3 first.
+
+### Added
+- Guest accounts: `SignInAnonymouslyAsync()` and `IsAnonymous`. A guest who signs up, or chooses Google or Apple, keeps the same `UserId`, so their progress, and no event is raised. Enable **Anonymous** in the Firebase Console
+- `UserBackendError.AccountAlreadyExists`: the Google or Apple account chosen by a guest already exists. They stay a guest until `SignInToExistingAccountAsync()`, to be called once the player agreed to leave their progress
+- Sign in with Apple, on iPhone and iPad: `SignInAppleAsync()`. It needs the free package `com.lupidan.apple-signin-unity` 1.5.0 or later, which the games without Apple do not have to install. The capability is added to the Xcode project during the build. Setup in the guide, §6
+- `IsGoogleSupported` and `IsAppleSupported`: hide the button of a sign-in that cannot work on the device
+- Sample: play without an account, Apple, and the choice between the progress of the guest and an existing account
+- Tests of the accounts against the local Firebase Auth emulator
+
+### Changed
+- Google Sign-In only runs on Android: on iOS it now fails with `NotSupported` ("Google Sign-In only works on an Android device."), and its CocoaPods are no longer added. Its native iOS code was never part of the package, and it needs an old library that cannot be installed next to Firebase 12
+- `DeleteAccountAsync` confirms the identity with Apple for an account that uses it, asks nothing to a guest, and revokes the Apple access. A revocation that fails is only logged
+
+### Fixed
+- An iOS build can be linked again: the native calls of Google Sign-In had no code to reach
+- Confirming the identity with Google always opens the account picker: after a wrong choice, `WrongAccount` came back at each try, without a way to choose again
+- Sample: an error of the Google button of the sign-up panel is shown on that panel
+
 ## [1.0.3] - 2026-12-25
 
 ⚠️ Breaking:
